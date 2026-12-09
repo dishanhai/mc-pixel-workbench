@@ -25,6 +25,7 @@ impl Format {
 pub(crate) struct Decoded {
     pub width: u32,
     pub height: u32,
+    pub source_bit_depth: u8,
     pub rgba: Vec<u8>,
     pub format: Option<Format>,
     pub read_only_reason: Option<String>,
@@ -34,7 +35,7 @@ fn png_error(error: impl std::fmt::Display) -> Error {
     Error::InvalidPng(format!("Invalid PNG: {error}"))
 }
 
-fn rgba_len(width: u32, height: u32) -> Result<usize> {
+pub(crate) fn rgba_len(width: u32, height: u32) -> Result<usize> {
     let pixels = u64::from(width) * u64::from(height);
     if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE || pixels > MAX_PIXELS {
         return Err(Error::Limit(format!(
@@ -91,6 +92,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded> {
     let height = info.height;
     let len = rgba_len(width, height)?;
     let color = info.color_type;
+    let source_bit_depth = info.bit_depth as u8;
     let format = metadata
         .filter(|_| {
             info.bit_depth == BitDepth::Eight
@@ -135,6 +137,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded> {
     Ok(Decoded {
         width,
         height,
+        source_bit_depth,
         rgba,
         format,
         read_only_reason,

@@ -71,4 +71,4 @@ cargo build --locked -p texture-cli
 
 详见 [MCP Skill](skills/minecraft-texture/SKILL.md) 和 [联动验收清单](docs/desktop-mcp-acceptance.md)。
 
-[Windows 验收清单](docs/windows-acceptance.md)
+[Windows 验收清单](docs/windows-acceptance.md) · [2.5 项目色板](docs/project-palette-v2.5.md)

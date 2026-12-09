@@ -377,6 +377,200 @@ fn external_metadata_blocks_save_and_second_server_cannot_own_workspace() {
     Client::new(&pack, false).stop();
 }
 
+const PALETTE_PROBE: &[u8] = include_bytes!(
+    "../../../fixtures/sample-pack/assets/workbench/textures/block/palette_probe.png"
+);
+const PALETTE_META: &[u8] = include_bytes!(
+    "../../../fixtures/sample-pack/assets/workbench/textures/block/palette_probe.png.mcmeta"
+);
+const PALETTE_ID: &str = "assets/test_pack/textures/item/palette_probe.png";
+
+#[test]
+fn headless_palette_counts_physical_pixels_and_invalidates_stale_pages() {
+    let pack = Pack::new("palette-stdio");
+    let png = pack.root.join(PALETTE_ID);
+    let metadata = png.with_extension("png.mcmeta");
+    fs::write(&png, PALETTE_PROBE).unwrap();
+    fs::write(&metadata, PALETTE_META).unwrap();
+    let mut client = Client::new(&pack, true);
+    let scope = |scope: &str| json!({"view":"palette","assetId":PALETTE_ID,"scope":scope});
+    let result = client.tool("inspect_asset", scope("frame"));
+    let frame = &result["structuredContent"];
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(frame["source"], "saved");
+    assert_eq!(frame["sourceFrame"], 0);
+    assert_eq!(frame["totalPixels"], 4);
+    assert_eq!(frame["transparentPixels"], 1);
+    assert_eq!(
+        frame["colors"],
+        json!([{"rgba":"#102030FF","count":2},{"rgba":"#10203080","count":1}])
+    );
+    let unplayed = client.tool(
+        "inspect_asset",
+        json!({"view":"palette","assetId":PALETTE_ID,"scope":"frame","frameIndex":2}),
+    );
+    assert_eq!(
+        unplayed["structuredContent"]["colors"][0],
+        json!({"rgba":"#00FF00FF","count":3})
+    );
+
+    let mut request = scope("source_sheet");
+    request["limit"] = json!(2);
+    let first = client.tool("inspect_asset", request.clone());
+    assert_eq!(first["isError"], false, "{first}");
+    assert!(
+        first["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["type"] != "image")
+    );
+    let data = &first["structuredContent"];
+    assert_eq!(data["totalPixels"], 12);
+    assert_eq!(data["distinctVisibleColors"], 4);
+    assert_eq!(data["transparentPixels"], 2);
+    assert_eq!(data["sourceFrame"], Value::Null);
+    assert_eq!(
+        data["colors"],
+        json!([{"rgba":"#00FF00FF","count":3},{"rgba":"#102030FF","count":3}])
+    );
+    assert_eq!(data["nextOffset"], 2);
+    request["offset"] = data["nextOffset"].clone();
+    request["snapshotId"] = data["snapshotId"].clone();
+    let second = client.tool("inspect_asset", request.clone());
+    assert_eq!(
+        second["structuredContent"]["snapshotId"],
+        data["snapshotId"]
+    );
+    assert_eq!(second["structuredContent"]["source"], "saved");
+    assert_eq!(second["structuredContent"]["nextOffset"], Value::Null);
+    assert_eq!(
+        second["structuredContent"]["colors"],
+        json!([{"rgba":"#0000FFFF","count":2},{"rgba":"#10203080","count":2}])
+    );
+    let mut different_scope = request.clone();
+    different_scope["scope"] = json!("frame");
+    error(
+        &client.tool("inspect_asset", different_scope),
+        "STALE_PALETTE_SNAPSHOT",
+    );
+    let mut different_asset = request.clone();
+    different_asset["assetId"] = json!("assets/test_pack/textures/item/coil.png");
+    error(
+        &client.tool("inspect_asset", different_asset),
+        "STALE_PALETTE_SNAPSHOT",
+    );
+    error(
+        &client.tool(
+            "inspect_asset",
+            json!({"view":"palette","assetId":PALETTE_ID,"offset":2}),
+        ),
+        "INVALID_PAGE",
+    );
+    error(
+        &client.tool(
+            "inspect_asset",
+            json!({"view":"palette","assetId":PALETTE_ID,"limit":65}),
+        ),
+        "INVALID_PAGE",
+    );
+    error(
+        &client.tool(
+            "inspect_asset",
+            json!({"view":"palette","assetId":PALETTE_ID,"scope":"source_sheet","frameIndex":0}),
+        ),
+        "INVALID_PALETTE_SCOPE",
+    );
+    error(
+        &client.tool("inspect_asset", json!({"view":"palette","scope":"project"})),
+        "PROJECT_PALETTE_UNAVAILABLE",
+    );
+
+    let proposed = client.tool(
+        "propose_edit",
+        json!({
+            "assetId":PALETTE_ID,
+            "baseRevision":data["revision"],
+            "edits":[{"x":1,"y":0,"rgba":[16,32,48,255]}],
+        }),
+    );
+    assert_eq!(proposed["isError"], false, "{proposed}");
+    assert_eq!(
+        client.tool(
+            "commit_edit",
+            json!({
+                "proposalId":proposed["structuredContent"]["proposalId"],
+                "target":"draft",
+            })
+        )["isError"],
+        false
+    );
+    error(
+        &client.tool("inspect_asset", request.clone()),
+        "STALE_PALETTE_SNAPSHOT",
+    );
+    let draft = client.tool("inspect_asset", scope("source_sheet"));
+    assert_eq!(draft["structuredContent"]["source"], "draft");
+    assert_eq!(
+        draft["structuredContent"]["colors"][0],
+        json!({"rgba":"#102030FF","count":4})
+    );
+    assert_eq!(fs::read(&png).unwrap(), PALETTE_PROBE);
+    assert_eq!(fs::read(&metadata).unwrap(), PALETTE_META);
+    client.stop();
+
+    let mut reopened = Client::new(&pack, false);
+    error(
+        &reopened.tool("inspect_asset", request),
+        "STALE_PALETTE_SNAPSHOT",
+    );
+    assert_eq!(
+        reopened.tool("inspect_asset", scope("source_sheet"))["structuredContent"]["source"],
+        "saved"
+    );
+    reopened.stop();
+}
+
+#[test]
+fn palette_color_budget_fails_without_incomplete_totals() {
+    let pack = Pack::new("palette-budget");
+    let image = texture_core::Snapshot {
+        asset_id: PALETTE_ID.into(),
+        revision: 0,
+        width: 257,
+        height: 256,
+        source_bit_depth: 8,
+        rgba: (0u32..257 * 256)
+            .flat_map(|i| {
+                let [_, r, g, b] = i.to_be_bytes();
+                [r, g, b, 255]
+            })
+            .collect(),
+        writable: true,
+        alpha_writable: true,
+        read_only_reason: None,
+        dirty: false,
+        animation: None,
+        animation_error: None,
+        can_undo: false,
+        can_redo: false,
+    };
+    let png = pack.root.join(PALETTE_ID);
+    let original = texture_core::snapshot_png(&image).unwrap();
+    fs::write(&png, &original).unwrap();
+    // This first page is tiny, but reporting exact totals still requires the full census.
+    let mut client = Client::new(&pack, false);
+    let result = client.tool(
+        "inspect_asset",
+        json!({"view":"palette","assetId":PALETTE_ID,"scope":"source_sheet","limit":1}),
+    );
+    error(&result, "LIMIT_EXCEEDED");
+    assert!(result["structuredContent"].get("totalPixels").is_none());
+    assert!(result["structuredContent"].get("colors").is_none());
+    assert_eq!(fs::read(&png).unwrap(), original);
+    client.stop();
+}
+
 #[cfg(windows)]
 mod desktop_link {
     use super::*;
@@ -472,6 +666,19 @@ mod desktop_link {
                     "mode":"desktop","diskSaveEnabled":false
                 }
             }),
+            Method::Inspect if request.params["view"] == "palette" => {
+                assert_eq!(request.params["scope"], "project");
+                assert_eq!(request.params["offset"], 2);
+                assert_eq!(request.params["limit"], 2);
+                assert_eq!(request.params["snapshotId"], "isolated-snapshot");
+                assert!(request.params["assetId"].is_null());
+                assert!(request.params["frameIndex"].is_null());
+                json!({"data": {
+                    "source":"saved", "scope":"project", "snapshotId":"isolated-snapshot",
+                    "swatches":[{"groupId":"g1","id":"s3","name":"Warm glow","rgba":"#C1A08085"}],
+                    "swatchCount":3, "nextOffset":null
+                }})
+            }
             Method::Inspect => {
                 let id = request.params["assetId"].as_str().unwrap();
                 let data = json!({"assetId": id, "revision": 7, "images": ["source_region"]});
@@ -548,6 +755,17 @@ mod desktop_link {
         assert_eq!(commit["annotations"]["destructiveHint"], false);
         let id = client.asset();
         assert_eq!(id, ASSET);
+        let project = client.tool("inspect_asset", json!({
+            "view":"palette","scope":"project","limit":2,"offset":2,"snapshotId":"isolated-snapshot",
+        }));
+        assert_eq!(project["isError"], false, "{project}");
+        assert_eq!(project["structuredContent"]["source"], "saved");
+        assert_eq!(
+            project["structuredContent"]["swatches"][0]["rgba"],
+            "#C1A08085"
+        );
+        assert_eq!(project["structuredContent"]["nextOffset"], Value::Null);
+        assert!(!project.to_string().contains("fixture_first"));
 
         let inspect = client.tool("inspect_asset", json!({"assetId":id,"view":"region"}));
         assert_eq!(inspect["structuredContent"]["revision"], 7);

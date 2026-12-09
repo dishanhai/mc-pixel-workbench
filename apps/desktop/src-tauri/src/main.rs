@@ -4,19 +4,27 @@ mod proposal_link;
 
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
 
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use texture_core::{AssetSummary, Diff, Error as CoreError, PixelEdit, Snapshot, Workspace};
+use texture_core::{
+    summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
+    PaletteScope, PaletteSnapshot, PaletteStore, PaletteSummary, PixelEdit, Snapshot, Workspace,
+};
 use texture_link::{workspace_key, DesktopServer, LinkError, Method, Request};
 
 use proposal_link::{Inbox, Proposal};
 
 const INBOX_EVENT: &str = "mcp-inbox-changed";
+const PALETTE_PAGE_SIZE: usize = 64;
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize)]
 struct Failure {
@@ -46,9 +54,11 @@ impl From<LinkError> for Failure {
 }
 
 struct Session {
+    id: u64,
     root: PathBuf,
     workspace: Workspace,
     inbox: Option<Inbox>,
+    project_palette: bool,
 }
 
 #[derive(Default)]
@@ -59,9 +69,12 @@ struct Desktop {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Project {
     name: String,
     assets: Vec<AssetSummary>,
+    session_id: u64,
+    project_palette: bool,
 }
 
 #[derive(Serialize)]
@@ -108,15 +121,19 @@ fn project(session: &Session) -> Cmd<Project> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "本地工作区".to_owned()),
         assets: session.workspace.list_assets()?,
+        session_id: session.id,
+        project_palette: session.project_palette,
     })
 }
 
-fn session(root: PathBuf) -> Cmd<Session> {
+fn session(root: PathBuf, project_palette: bool) -> Cmd<Session> {
     let workspace = Workspace::new(&root)?;
     Ok(Session {
+        id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
         root,
         workspace,
         inbox: None,
+        project_palette,
     })
 }
 
@@ -175,12 +192,18 @@ async fn pick_workspace(app: AppHandle, state: State<'_, Store>) -> Cmd<Option<P
     let mut state = state_lock(&state)?;
     if let Some(current) = state
         .session
-        .as_ref()
+        .as_mut()
         .filter(|current| current.root == root)
     {
-        return Ok(Some(project(current)?));
+        let mut result = project(current)?;
+        current.project_palette = true;
+        result.project_palette = true;
+        if let Some(inbox) = current.inbox.as_mut() {
+            inbox.set_project_palette_path(project_palette_path(&app, &current.root).ok());
+        }
+        return Ok(Some(result));
     }
-    let candidate = session(root)?;
+    let candidate = session(root, true)?;
     let result = project(&candidate)?;
     state.session = Some(candidate);
     state.link_error = None;
@@ -232,7 +255,7 @@ async fn pick_texture(app: AppHandle, state: State<'_, Store>) -> Cmd<Option<Ope
         path.strip_prefix(root)
             .map_err(|error| Failure::new("INVALID_ASSET", error.to_string()))?,
     )?;
-    let mut candidate = session(root.to_path_buf())?;
+    let mut candidate = session(root.to_path_buf(), false)?;
     let snapshot = candidate.workspace.open(&asset_id)?;
     let result = OpenTexture {
         project: project(&candidate)?,
@@ -327,6 +350,108 @@ async fn diff_texture(state: State<'_, Store>, asset_id: String) -> Cmd<Diff> {
     with_session(&state, |session| Ok(session.workspace.diff(&asset_id)?))
 }
 
+fn require_session(session: &Session, expected: u64) -> Cmd<()> {
+    if session.id != expected {
+        return Err(Failure::new(
+            "STALE_SESSION",
+            "工作区已切换，本次色板操作没有执行。",
+        ));
+    }
+    Ok(())
+}
+
+fn project_palette_path(app: &AppHandle, root: &Path) -> Cmd<PathBuf> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| Failure::new("PALETTE_UNAVAILABLE", error.to_string()))?;
+    Ok(dir
+        .join("project-palettes")
+        .join(format!("{}.json", workspace_key(root)?)))
+}
+
+fn project_palette_store(app: &AppHandle, session: &Session, session_id: u64) -> Cmd<PaletteStore> {
+    require_session(session, session_id)?;
+    if !session.project_palette {
+        return Err(Failure::new(
+            "PROJECT_REQUIRED",
+            "请先打开工作区。单独打开 PNG 不会创建项目色板。",
+        ));
+    }
+    Ok(PaletteStore::open(project_palette_path(
+        app,
+        &session.root,
+    )?)?)
+}
+
+#[tauri::command]
+async fn read_project_palette(
+    app: AppHandle,
+    state: State<'_, Store>,
+    session_id: u64,
+) -> Cmd<PaletteSnapshot> {
+    with_session(&state, |session| {
+        Ok(project_palette_store(&app, session, session_id)?
+            .snapshot()
+            .clone())
+    })
+}
+
+#[tauri::command]
+async fn update_project_palette(
+    app: AppHandle,
+    state: State<'_, Store>,
+    session_id: u64,
+    expected_revision: String,
+    action: PaletteAction,
+) -> Cmd<PaletteCommit> {
+    with_session(&state, |session| {
+        Ok(project_palette_store(&app, session, session_id)?.apply(&expected_revision, action)?)
+    })
+}
+
+#[tauri::command]
+async fn texture_palette(
+    state: State<'_, Store>,
+    session_id: u64,
+    asset_id: String,
+    expected_revision: u64,
+    scope: PaletteScope,
+    offset: usize,
+) -> Cmd<PaletteSummary> {
+    let snapshot = with_session(&state, |session| {
+        require_session(session, session_id)?;
+        session
+            .workspace
+            .cached_snapshot(&asset_id)
+            .filter(|snapshot| snapshot.revision == expected_revision)
+            .cloned()
+            .ok_or_else(|| Failure::new("STALE_REVISION", "材质草稿已变化，请重新读取用色。"))
+    })?;
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        let mut summary = summarize_palette(&snapshot, scope)?;
+        summary.colors = summary
+            .colors
+            .into_iter()
+            .skip(offset)
+            .take(PALETTE_PAGE_SIZE)
+            .collect();
+        Ok::<_, CoreError>(summary)
+    })
+    .await
+    .map_err(|_| Failure::new("PALETTE_FAILED", "用色统计暂不可用。"))??;
+    with_session(&state, |session| {
+        require_session(session, session_id)?;
+        if session.workspace.cached_revision(&asset_id) != Some(expected_revision) {
+            return Err(Failure::new(
+                "STALE_REVISION",
+                "材质草稿已变化，请重新读取用色。",
+            ));
+        }
+        Ok(summary)
+    })
+}
+
 fn snapshot_mcp(state: &Desktop) -> McpState {
     let inbox = state
         .session
@@ -392,6 +517,20 @@ fn link_unavailable() -> LinkError {
 }
 
 async fn receive(app: &AppHandle, request: Request) -> Result<Value, LinkError> {
+    if Inbox::is_palette_request(&request) {
+        let work = with_link(app, false, |inbox, workspace| {
+            inbox.prepare_palette(workspace, request)
+        })?;
+        let (stamp, result) = tauri::async_runtime::spawn_blocking(move || work.run())
+            .await
+            .map_err(|_| {
+                LinkError::new("PALETTE_FAILED", "The desktop palette worker failed.")
+            })??;
+        return with_link(app, false, |inbox, workspace| {
+            inbox.validate_palette(workspace, &stamp)?;
+            Ok(result)
+        });
+    }
     if matches!(request.method, Method::Audit) {
         let work = with_link(app, false, |inbox, workspace| {
             inbox.prepare_audit(workspace, request)
@@ -427,7 +566,10 @@ async fn set_mcp_enabled(app: AppHandle, state: State<'_, Store>, enabled: bool)
             }
             guard.link_error = None;
         } else {
-            let inbox = Inbox::new(workspace_key(&session.root)?);
+            let mut inbox = Inbox::new(workspace_key(&session.root)?);
+            if session.project_palette {
+                inbox.set_project_palette_path(project_palette_path(&app, &session.root).ok());
+            }
             if !guard.listening {
                 let server = DesktopServer::bind()?;
                 let handle = app.clone();
@@ -532,6 +674,9 @@ fn main() {
             reload_texture,
             save_texture,
             diff_texture,
+            texture_palette,
+            read_project_palette,
+            update_project_palette,
             mcp_state,
             set_mcp_enabled,
             mcp_proposal,

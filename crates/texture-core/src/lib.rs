@@ -2,11 +2,20 @@
 
 mod animation;
 mod audit;
+mod palette;
 mod png_io;
+mod project_palette;
 mod workspace;
 
 pub use audit::audit_snapshot;
+pub use palette::{
+    summarize_palette, PaletteColor, PaletteScope, PaletteSummary, MAX_PALETTE_COLORS,
+};
 pub use png_io::{png_region, snapshot_png};
+pub use project_palette::{
+    PaletteAction, PaletteCommit, PaletteGroup, PaletteSnapshot, PaletteStore, PaletteSwatch,
+    ProjectPalette,
+};
 pub use workspace::Workspace;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +31,8 @@ pub enum Error {
     Busy,
     StaleRevision { expected: u64, actual: u64 },
     ExternalChange,
+    PaletteConflict,
+    InvalidPalette(String),
     ReadOnly(String),
     InvalidEdit(String),
     Limit(String),
@@ -36,6 +47,8 @@ impl Error {
             Self::Busy => "WORKSPACE_BUSY",
             Self::StaleRevision { .. } => "STALE_REVISION",
             Self::ExternalChange => "EXTERNAL_CHANGE",
+            Self::PaletteConflict => "PALETTE_CONFLICT",
+            Self::InvalidPalette(_) => "INVALID_PALETTE",
             Self::ReadOnly(_) => "READ_ONLY",
             Self::InvalidEdit(_) => "INVALID_EDIT",
             Self::Limit(_) => "LIMIT_EXCEEDED",
@@ -49,6 +62,7 @@ impl fmt::Display for Error {
             Self::Io(err) => write!(f, "{err}"),
             Self::InvalidAsset(s)
             | Self::InvalidPng(s)
+            | Self::InvalidPalette(s)
             | Self::ReadOnly(s)
             | Self::InvalidEdit(s)
             | Self::Limit(s) => f.write_str(s),
@@ -61,6 +75,9 @@ impl fmt::Display for Error {
                     "Edit based on revision {expected}, but the current revision is {actual}."
                 )
             }
+            Self::PaletteConflict => f.write_str(
+                "The project palette changed or is being saved elsewhere. Refresh it before retrying.",
+            ),
             Self::ExternalChange => f.write_str(
                 "The PNG or its .png.mcmeta changed on disk. Reload it before editing or saving.",
             ),
@@ -98,6 +115,8 @@ pub struct Snapshot {
     pub revision: u64,
     pub width: u32,
     pub height: u32,
+    /// Source PNG channel depth; 16-bit sources are 8-bit previews only.
+    pub source_bit_depth: u8,
     /// Straight RGBA8 in row-major order, including the RGB of fully transparent pixels.
     pub rgba: Vec<u8>,
     pub writable: bool,

@@ -1,4 +1,5 @@
 use std::{
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -6,8 +7,14 @@ use std::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use texture_core::{audit_snapshot, png_region, PixelEdit, Rect, Snapshot, Workspace};
-use texture_link::{LinkError, Method, Request};
+use texture_core::{
+    audit_snapshot, png_region, summarize_palette, PaletteScope, PaletteStore, PixelEdit, Rect,
+    Snapshot, Workspace,
+};
+use texture_link::{
+    palette_view::{Page, Scope},
+    LinkError, Method, Request,
+};
 
 const MAX_EDITS: usize = 512;
 const MAX_PROPOSALS: usize = 48;
@@ -71,6 +78,7 @@ pub(crate) struct Inbox {
     key: String,
     epoch: String,
     seen_cli: bool,
+    project_palette_path: Option<PathBuf>,
     entries: Vec<Proposal>,
 }
 
@@ -90,16 +98,22 @@ enum View {
     Diff,
     Animation,
     Item,
+    Palette,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Inspect {
-    asset_id: String,
+    asset_id: Option<String>,
     view: Option<View>,
     region: Option<Rect>,
     proposal_id: Option<String>,
     step: Option<usize>,
+    scope: Option<String>,
+    frame_index: Option<u32>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    snapshot_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +170,99 @@ impl AuditTask {
     }
 }
 
+enum PaletteInput {
+    Pixels(Snapshot, Scope),
+    Project(PathBuf),
+}
+
+pub(crate) struct PaletteTask {
+    input: PaletteInput,
+    page: Page,
+    epoch: String,
+}
+
+pub(crate) struct PaletteStamp {
+    epoch: String,
+    asset_revision: Option<(String, u64, bool)>,
+}
+
+impl PaletteTask {
+    pub(crate) fn run(self) -> LinkResult<(PaletteStamp, Value)> {
+        let (asset_revision, result) = match self.input {
+            PaletteInput::Pixels(snapshot, scope) => {
+                let id = self.page.pixels_snapshot(
+                    &self.epoch,
+                    &snapshot.asset_id,
+                    snapshot.revision,
+                    snapshot.dirty,
+                    scope,
+                )?;
+                let pixel_scope = match scope {
+                    Scope::Frame(frame_index) => PaletteScope::Frame { frame_index },
+                    Scope::SourceSheet => PaletteScope::SourceSheet,
+                    Scope::Project => unreachable!(),
+                };
+                let summary = summarize_palette(&snapshot, pixel_scope).map_err(core_error)?;
+                let count = summary.colors.len();
+                let (colors, next) = self.page.select(summary.colors.into_iter(), count)?;
+                let result = json!({
+                    "assetId": snapshot.asset_id, "revision": snapshot.revision,
+                    "source": if snapshot.dirty { "draft" } else { "saved" },
+                    "scope": scope.name(), "sourceFrame": scope.source_frame(), "snapshotId": id,
+                    "totalPixels": summary.total_pixels, "transparentPixels": summary.transparent_pixels,
+                    "distinctVisibleColors": summary.distinct_visible_colors,
+                    "colors": colors, "nextOffset": next,
+                });
+                (
+                    Some((snapshot.asset_id, snapshot.revision, snapshot.dirty)),
+                    result,
+                )
+            }
+            PaletteInput::Project(path) => {
+                let store = PaletteStore::open(path).map_err(|error| {
+                    LinkError::new(
+                        error.code(),
+                        "Could not read the saved project palette. See the Workbench.",
+                    )
+                })?;
+                let snapshot = store.snapshot();
+                let id = self
+                    .page
+                    .snapshot(&self.epoch, ("project", &snapshot.revision))?;
+                let groups = &snapshot.palette.groups;
+                let count = groups
+                    .iter()
+                    .map(|group| group.swatches.len())
+                    .sum::<usize>();
+                let swatches = groups
+                    .iter()
+                    .flat_map(|group| group.swatches.iter().map(move |swatch| (group, swatch)));
+                let (swatches, next) = self.page.select(swatches, count)?;
+                let swatches: Vec<_> = swatches.into_iter().map(|(group, swatch)| {
+                    json!({"groupId":group.id, "id":swatch.id, "name":swatch.name, "rgba":swatch.rgba})
+                }).collect();
+                let groups: Vec<_> = groups.iter().map(|group| {
+                    json!({"id":group.id, "name":group.name, "swatchCount":group.swatches.len()})
+                }).collect();
+                (
+                    None,
+                    json!({
+                        "source":"saved", "scope":"project", "paletteRevision":snapshot.revision,
+                        "schemaVersion":snapshot.palette.schema_version,
+                        "snapshotId":id, "groups":groups, "swatches":swatches, "swatchCount":count,
+                        "nextOffset":next,
+                    }),
+                )
+            }
+        };
+        let stamp = PaletteStamp {
+            epoch: self.epoch,
+            asset_revision,
+        };
+        Ok((stamp, data(result)))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Lookup {
@@ -173,8 +280,93 @@ impl Inbox {
             key,
             epoch: format!("{:x}_{now:x}_{id:x}", std::process::id()),
             seen_cli: false,
+            project_palette_path: None,
             entries: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_project_palette_path(&mut self, path: Option<PathBuf>) {
+        self.project_palette_path = path;
+    }
+
+    pub(crate) fn is_palette_request(request: &Request) -> bool {
+        request.method == Method::Inspect && request.params["view"] == "palette"
+    }
+
+    pub(crate) fn prepare_palette(
+        &self,
+        workspace: &mut Workspace,
+        mut request: Request,
+    ) -> LinkResult<PaletteTask> {
+        self.authorize(&mut request)?;
+        let args: Inspect = decode(request.params)?;
+        if args.proposal_id.is_some() || args.region.is_some() || args.step.is_some() {
+            return Err(LinkError::new(
+                "INVALID_PALETTE_QUERY",
+                "Palette inspection uses the working texture, not a candidate, crop, or playback step.",
+            ));
+        }
+        let scope = Scope::parse(args.scope.as_deref(), args.frame_index)?;
+        let page = Page::new(args.offset, args.limit, args.snapshot_id)?;
+        let input = match scope {
+            Scope::Project => {
+                if args.asset_id.is_some() {
+                    return Err(LinkError::new(
+                        "INVALID_PALETTE_QUERY",
+                        "The project palette comes from the shared workspace. Omit assetId.",
+                    ));
+                }
+                let path = self.project_palette_path.clone().ok_or_else(|| {
+                    LinkError::new(
+                        "PROJECT_PALETTE_UNAVAILABLE",
+                        "No saved project palette is available for this desktop workspace.",
+                    )
+                })?;
+                PaletteInput::Project(path)
+            }
+            Scope::Frame(_) | Scope::SourceSheet => {
+                let asset_id = args
+                    .asset_id
+                    .as_deref()
+                    .ok_or_else(|| LinkError::new("INVALID_ASSET", "Choose a texture assetId."))?;
+                let snapshot = workspace.open(asset_id).map_err(core_error)?;
+                PaletteInput::Pixels(snapshot, scope)
+            }
+        };
+        Ok(PaletteTask {
+            input,
+            page,
+            epoch: self.epoch.clone(),
+        })
+    }
+
+    pub(crate) fn validate_palette(
+        &self,
+        workspace: &Workspace,
+        stamp: &PaletteStamp,
+    ) -> LinkResult<()> {
+        if self.epoch != stamp.epoch {
+            return Err(LinkError::new(
+                "STALE_LINK_SESSION",
+                "The desktop workspace changed during palette inspection. Reconnect the MCP client.",
+            ));
+        }
+        if stamp
+            .asset_revision
+            .as_ref()
+            .is_some_and(|(asset, revision, dirty)| {
+                workspace
+                    .cached_snapshot(asset)
+                    .map(|s| (s.revision, s.dirty))
+                    != Some((*revision, *dirty))
+            })
+        {
+            return Err(LinkError::new(
+                "STALE_PALETTE_SNAPSHOT",
+                "The texture changed during palette inspection. Request its first page again.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn seen_cli(&self) -> bool {
@@ -338,6 +530,11 @@ impl Inbox {
                 json!({"mode":"desktop", "connected":true, "workspaceSession":self.epoch}),
             ));
         }
+        if Self::is_palette_request(&request) {
+            let (stamp, result) = self.prepare_palette(workspace, request)?.run()?;
+            self.validate_palette(workspace, &stamp)?;
+            return Ok(result);
+        }
         self.authorize(&mut request)?;
         self.refresh_pending(workspace);
         match request.method {
@@ -453,7 +650,22 @@ impl Inbox {
     }
 
     fn inspect(&self, workspace: &mut Workspace, args: Inspect) -> LinkResult<Value> {
-        let source = workspace.open(&args.asset_id).map_err(core_error)?;
+        if args.scope.is_some()
+            || args.frame_index.is_some()
+            || args.offset.is_some()
+            || args.limit.is_some()
+            || args.snapshot_id.is_some()
+        {
+            return Err(LinkError::new(
+                "INVALID_PALETTE_QUERY",
+                "Palette options require view: palette.",
+            ));
+        }
+        let asset = args
+            .asset_id
+            .as_deref()
+            .ok_or_else(|| LinkError::new("INVALID_ASSET", "Choose a texture assetId."))?;
+        let source = workspace.open(asset).map_err(core_error)?;
         let proposal = args
             .proposal_id
             .as_deref()
@@ -467,6 +679,7 @@ impl Inbox {
         info["proposalId"] = json!(args.proposal_id);
         let mut images = Vec::new();
         match args.view.unwrap_or(View::Summary) {
+            View::Palette => unreachable!(),
             View::Summary => {}
             View::Region => {
                 let region = crop(viewed, args.region, None)?;
@@ -954,5 +1167,206 @@ mod tests {
         assert_eq!(inbox.entry(&id).unwrap().state, Status::Stale);
         assert_eq!(ws.open(ASSET).unwrap().revision, 0);
         assert_eq!(fs::read(root.path().join(ASSET)).unwrap(), PNG);
+    }
+
+    #[test]
+    fn palette_worker_reads_the_authorized_draft_and_drops_old_results() {
+        let (root, mut ws) = workspace();
+        let png = include_bytes!(
+            "../../../../fixtures/sample-pack/assets/workbench/textures/block/palette_probe.png"
+        );
+        let meta = include_bytes!(
+            "../../../../fixtures/sample-pack/assets/workbench/textures/block/palette_probe.png.mcmeta"
+        );
+        fs::write(root.path().join("probe.png"), png).unwrap();
+        fs::write(root.path().join("probe.png.mcmeta"), meta).unwrap();
+        let mut inbox = Inbox::new("fixture".into());
+        let epoch = inbox.epoch.clone();
+        let req = |scope, attrs: Value| {
+            let mut params = json!({"workspaceSession":epoch,"view":"palette","assetId":"probe.png","scope":scope});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(attrs.as_object().unwrap().clone());
+            Request {
+                workspace_key: "fixture".into(),
+                method: Method::Inspect,
+                params,
+            }
+        };
+        let mut wrong = req("source_sheet", json!({}));
+        wrong.workspace_key = "wrong".into();
+        assert_eq!(
+            inbox.prepare_palette(&mut ws, wrong).err().unwrap().code,
+            "NO_MATCHING_WORKSPACE"
+        );
+
+        let saved = inbox
+            .dispatch(&mut ws, req("source_sheet", json!({"limit":2})))
+            .unwrap();
+        let data = &saved["data"];
+        assert_eq!(data["source"], "saved");
+        assert_eq!(data["transparentPixels"], 2);
+        assert_eq!(data["nextOffset"], 2);
+        assert!(saved["images"].as_array().unwrap().is_empty());
+        let pending = inbox
+            .prepare_palette(&mut ws, req("source_sheet", json!({})))
+            .unwrap();
+        let first = ws.open("probe.png").unwrap();
+        let second = ws
+            .edit(
+                "probe.png",
+                first.revision,
+                &[PixelEdit {
+                    x: 1,
+                    y: 0,
+                    rgba: [16, 32, 48, 255],
+                }],
+            )
+            .unwrap();
+        assert!(second.dirty);
+        let (stamp, _) = pending.run().unwrap();
+        assert_eq!(
+            inbox.validate_palette(&ws, &stamp).unwrap_err().code,
+            "STALE_PALETTE_SNAPSHOT"
+        );
+        assert_eq!(
+            Inbox::new("fixture".into())
+                .validate_palette(&ws, &stamp)
+                .unwrap_err()
+                .code,
+            "STALE_LINK_SESSION"
+        );
+        let expired = inbox
+            .dispatch(
+                &mut ws,
+                req(
+                    "source_sheet",
+                    json!({"offset":2, "snapshotId":data["snapshotId"]}),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(expired.code, "STALE_PALETTE_SNAPSHOT");
+        let draft = inbox
+            .dispatch(&mut ws, req("source_sheet", json!({})))
+            .unwrap();
+        assert_eq!(draft["data"]["source"], "draft");
+        assert_eq!(
+            draft["data"]["colors"][0],
+            json!({"rgba":"#102030FF","count":4})
+        );
+        assert_eq!(fs::read(root.path().join("probe.png")).unwrap(), png);
+        assert_eq!(
+            fs::read(root.path().join("probe.png.mcmeta")).unwrap(),
+            meta
+        );
+    }
+
+    #[test]
+    fn project_palette_only_reads_the_gui_bound_saved_file() {
+        use texture_core::PaletteAction;
+
+        let (root, mut ws) = workspace();
+        let appdata = tempfile::tempdir().unwrap();
+        let project = appdata.path().join("project-palettes").join("one.json");
+        let mut inbox = Inbox::new("fixture".into());
+        let epoch = inbox.epoch.clone();
+        let req = |attrs: Value| {
+            let mut params = json!({"workspaceSession":epoch,"view":"palette","scope":"project"});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(attrs.as_object().unwrap().clone());
+            Request {
+                workspace_key: "fixture".into(),
+                method: Method::Inspect,
+                params,
+            }
+        };
+        assert_eq!(
+            inbox.dispatch(&mut ws, req(json!({}))).unwrap_err().code,
+            "PROJECT_PALETTE_UNAVAILABLE"
+        );
+        inbox.set_project_palette_path(Some(project.clone()));
+        let empty = inbox.dispatch(&mut ws, req(json!({}))).unwrap();
+        assert_eq!(empty["data"]["swatchCount"], 0);
+        assert_eq!(empty["data"]["source"], "saved");
+        assert!(
+            !project.parent().unwrap().exists(),
+            "reading must not create a palette directory"
+        );
+        assert_eq!(
+            inbox
+                .dispatch(&mut ws, req(json!({"assetId":"other.json"})))
+                .unwrap_err()
+                .code,
+            "INVALID_PALETTE_QUERY"
+        );
+        assert_eq!(
+            inbox
+                .dispatch(&mut ws, req(json!({"path":"other.json"})))
+                .unwrap_err()
+                .code,
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            inbox
+                .dispatch(&mut ws, req(json!({"action":"save"})))
+                .unwrap_err()
+                .code,
+            "INVALID_PARAMS"
+        );
+
+        let mut gui_store = PaletteStore::open(&project).unwrap();
+        let rev = gui_store.snapshot().revision.clone();
+        let first = gui_store
+            .apply(
+                &rev,
+                PaletteAction::AddSwatch {
+                    group_id: None,
+                    name: Some("Glass".into()),
+                    rgba: "#12345680".into(),
+                },
+            )
+            .unwrap();
+        let group_id = first.group_id.unwrap();
+        let second = gui_store
+            .apply(
+                &first.snapshot.revision,
+                PaletteAction::AddSwatch {
+                    group_id: Some(group_id.clone()),
+                    name: Some("Frame".into()),
+                    rgba: "#123456FF".into(),
+                },
+            )
+            .unwrap();
+        let bytes = fs::read(&project).unwrap();
+        let output = inbox.dispatch(&mut ws, req(json!({"limit":1}))).unwrap();
+        let page = &output["data"];
+        assert_eq!(page["groups"][0]["id"], group_id);
+        assert_eq!(page["swatches"][0]["rgba"], "#12345680");
+        assert_eq!(page["swatchCount"], 2);
+        assert_eq!(page["nextOffset"], 1);
+        assert_eq!(page["paletteRevision"], second.snapshot.revision);
+        let sequence = req(json!({"offset":1,"limit":1,"snapshotId":page["snapshotId"]}));
+        let last = inbox.dispatch(&mut ws, sequence.clone()).unwrap();
+        assert_eq!(last["data"]["swatches"][0]["rgba"], "#123456FF");
+        assert_eq!(last["data"]["nextOffset"], Value::Null);
+        assert_eq!(fs::read(&project).unwrap(), bytes);
+        assert_eq!(fs::read(root.path().join(ASSET)).unwrap(), PNG);
+
+        gui_store
+            .apply(
+                &second.snapshot.revision,
+                PaletteAction::RenameGroup {
+                    group_id,
+                    name: "Reviewed".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            inbox.dispatch(&mut ws, sequence).unwrap_err().code,
+            "STALE_PALETTE_SNAPSHOT"
+        );
     }
 }

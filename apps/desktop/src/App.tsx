@@ -9,6 +9,8 @@ import type { Tool } from "./PixelCanvas.tsx";
 import { cssRgb, fitFrame } from "./pixels.ts";
 import { McpDock } from "./McpDock.tsx";
 import { candidatePreview, stepForEdit } from "./mcp-preview.ts";
+import { PalettePane } from "./PalettePane.tsx";
+import { nextRecent } from "./palette-state.ts";
 
 const tools = [
   { id: "pen", name: "铅笔", key: "B" }, { id: "erase", name: "橡皮", key: "E" },
@@ -54,6 +56,8 @@ export function App() {
   const [busy, setBusy] = useState("");
   const [confirm, setConfirm] = useState<"reload" | "exit" | null>(null);
   const [inspect, setInspect] = useState(false);
+  const [wideInspector, setWideInspector] = useState(() => !matchMedia("(max-width: 790px)").matches);
+  const [recent, setRecent] = useState<string[]>([]);
   const [showMcp, setShowMcp] = useState(false);
   const [mcp, setMcp] = useState<McpState>(EMPTY_MCP);
   const [proposalDetail, setProposalDetail] = useState<ProposalDetail | null>(null);
@@ -105,6 +109,7 @@ export function App() {
   }
 
   function acceptProject(next: Project) {
+    if (project?.sessionId !== next.sessionId) setRecent([]);
     setProposalDetail(null);
     setPreviewing(false);
     setProject(next);
@@ -173,6 +178,7 @@ export function App() {
     void run("关闭工作区", async () => {
       await api.closeWorkspace();
       setProject(null);
+      setRecent([]);
       setProposalDetail(null);
       setMcp(EMPTY_MCP);
       setQuery("");
@@ -198,7 +204,11 @@ export function App() {
       setStatus(label === "保存文件" ? "已保存到磁盘" : label === "从磁盘重载" ? "已从磁盘重载" : label + "完成");
     });
   };
-  const commit = (edits: PixelEdit[]) => mutate("笔触", snapshot => api.edit(snapshot, edits));
+  const commit = (edits: PixelEdit[]) => mutate("笔触", async snapshot => {
+    const next = await api.edit(snapshot, edits);
+    if (snapshot.revision !== next.revision && edits[0]) setRecent(items => nextRecent(items, edits[0].rgba));
+    return next;
+  });
   const undo = () => { if (!activePreview && doc?.canUndo) void mutate("撤销", api.undo); };
   const redo = () => { if (!activePreview && doc?.canRedo) void mutate("重做", api.redo); };
   const save = () => { if (!activePreview && doc?.writable && doc.dirty) void mutate("保存文件", api.save, true); };
@@ -293,7 +303,15 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const media = matchMedia("(max-width: 790px)");
+    const update = () => setWideInspector(!media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
     const key = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLElement && event.target.closest(".palette-pane")) return;
       const editable = event.target instanceof HTMLElement && event.target.closest("input,textarea,[contenteditable]");
       if (event.isComposing || event.keyCode === 229 || confirm) return;
       const value = event.key.toLowerCase();
@@ -451,6 +469,11 @@ export function App() {
 
       <aside className="inspector" aria-label="材质检查器">
         <div className="panel-title"><span className="kicker">02 / INSPECT</span><h2>检查器</h2></div>
+        {project && <PalettePane key={String(project.sessionId) + ":" + project.projectPalette} project={project}
+          doc={doc} step={step} color={color} defaults={palette} recent={recent} visible={wideInspector || inspect}
+          busy={Boolean(busy)} onPick={value => {
+            if (!working.current && !live.current.stroke) setColor(value);
+          }}/>}
         {doc && previewRegion ? <>
           <section className="inspect-pane">
             <div className="pane-label"><h3>材质预览</h3><span className="mono">{playing ? "PLAY" : animation ? "FRAME" : "STATIC"}</span></div>
@@ -458,17 +481,7 @@ export function App() {
             <div className="stat-row"><span>原图尺寸</span><span className="mono">{doc.width} × {doc.height}</span></div>
             {animation && <div className="stat-row"><span>播放步 / 源帧</span><span className="mono">{(playing ? previewStep : Math.max(0, step)) + 1} / {animation.frames[playing ? previewStep : Math.max(0, step)]?.index}</span></div>}
           </section>
-          <section className="inspect-pane">
-            <div className="pane-label"><h3>画笔颜色</h3><span className="mono">{cssRgb(color).toUpperCase()}</span></div>
-            <div className="palette">{palette.map(swatch => <button key={cssRgb(swatch)}
-              className="swatch" aria-label={cssRgb(swatch)} aria-pressed={cssRgb(swatch) === cssRgb(color)}
-              style={{background: cssRgb(swatch)}} onClick={() => setColor(swatch)}/>)}</div>
-            <label className="alpha"><span>不透明度</span><span className="mono">{Math.round(color[3] * 100 / 255)}%</span>
-              <input type="range" min="0" max="255" disabled={!alphaWritable} value={color[3]}
-                onChange={event => setColor(([r, g, b]) => [r, g, b, Number(event.target.value)])}/>
-            </label>
-            {!alphaWritable && <p className="quiet small">当前为 RGB 材质，不写入透明像素。</p>}
-          </section>
+
           <section className="inspect-pane">
             <div className="pane-label"><h3>磁盘对比</h3><button className="icon-btn toggle" title="显示对比区域"
               aria-label="显示磁盘对比区域" aria-pressed={comparison} onClick={() => setComparison(!comparison)}><Icon name="diff"/></button></div>

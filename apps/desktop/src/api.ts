@@ -25,7 +25,31 @@ export type Snapshot = {
   animation: Animation | null;
   animationError: string | null;
 };
-export type Project = { name: string; assets: { assetId: string; sizeBytes: number }[] };
+export type Project = {
+  name: string;
+  assets: { assetId: string; sizeBytes: number }[];
+  sessionId: number;
+  projectPalette: boolean;
+};
+export type PaletteScope = { kind: "frame"; frameIndex: number } | { kind: "source_sheet" };
+export type PaletteColor = { rgba: string; count: number };
+export type PaletteSummary = {
+  scope: PaletteScope;
+  totalPixels: number;
+  transparentPixels: number;
+  distinctVisibleColors: number;
+  colors: PaletteColor[];
+};
+export type PaletteSwatch = { id: string; name?: string | null; rgba: string };
+export type PaletteGroup = { id: string; name: string; swatches: PaletteSwatch[] };
+export type ProjectPalette = { revision: string; schemaVersion: number; groups: PaletteGroup[] };
+export type PaletteCommit = ProjectPalette & { groupId?: string; swatchId?: string };
+export type PaletteAction =
+  | { kind: "createGroup"; name: string }
+  | { kind: "renameGroup"; groupId: string; name: string }
+  | { kind: "reorderGroups"; ids: string[] }
+  | { kind: "addSwatch"; groupId?: string; rgba: string; name?: string }
+  | { kind: "reorderSwatches"; groupId: string; ids: string[] };
 export type Diff = {
   assetId: string;
   revision: number;
@@ -74,6 +98,11 @@ export const api = {
   reload: (doc: Snapshot) => invoke<Snapshot>("reload_texture", args(doc)),
   save: (doc: Snapshot) => invoke<Snapshot>("save_texture", args(doc)),
   diff: (assetId: string) => invoke<Diff>("diff_texture", { assetId }),
+  texturePalette: (sessionId: number, doc: Snapshot, scope: PaletteScope, offset: number) =>
+    invoke<PaletteSummary>("texture_palette", { sessionId, ...args(doc), scope, offset }),
+  projectPalette: (sessionId: number) => invoke<ProjectPalette>("read_project_palette", { sessionId }),
+  updatePalette: (sessionId: number, expectedRevision: string, action: PaletteAction) =>
+    invoke<PaletteCommit>("update_project_palette", { sessionId, expectedRevision, action }),
   mcpState: () => invoke<McpState>("mcp_state"),
   setMcpEnabled: (enabled: boolean) => invoke<McpState>("set_mcp_enabled", { enabled }),
   mcpProposal: (proposalId: string) => invoke<ProposalDetail>("mcp_proposal", { proposalId }),

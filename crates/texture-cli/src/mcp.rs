@@ -15,8 +15,8 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use texture_core::{PixelEdit, Workspace, audit_snapshot};
-use texture_link::Method;
+use texture_core::{PaletteScope, PixelEdit, Workspace, audit_snapshot, summarize_palette};
+use texture_link::{LinkError, Method, palette_view};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -73,12 +73,14 @@ enum View {
     Diff,
     Animation,
     Item,
+    Palette,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Inspection {
-    asset_id: String,
+    /// Required except for the desktop project's saved palette.
+    asset_id: Option<String>,
     #[serde(default)]
     view: View,
     /// Up to 96 × 96 source pixels; optional for region and diff.
@@ -87,6 +89,21 @@ struct Inspection {
     proposal_id: Option<String>,
     /// Zero-based playback step for animation view (defaults to the first step).
     step: Option<usize>,
+    /// Palette scope: frame (default), source_sheet, or project (desktop only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    /// Physical source-frame index for palette frame scope, not a playback step. Defaults to 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_index: Option<u32>,
+    /// For palette only. A page's nextOffset, omitted on the first request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<usize>,
+    /// For palette only. Defaults to 25, maximum 64.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    /// Required with a nonzero palette offset; copy it from the first page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -165,6 +182,12 @@ impl From<texture_core::Error> for ToolError {
     }
 }
 
+impl From<LinkError> for ToolError {
+    fn from(error: LinkError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
 pub(crate) type ToolResult<T> = Result<T, ToolError>;
 pub(crate) type Response = (Value, Vec<ContentBlock>);
 
@@ -238,13 +261,64 @@ impl State {
         )
     }
 
+    fn inspect_palette(&mut self, args: Inspection) -> ToolResult<Response> {
+        if args.proposal_id.is_some() || args.region.is_some() || args.step.is_some() {
+            return Err(ToolError::new(
+                "INVALID_PALETTE_QUERY",
+                "Palette inspection uses the working texture, not a candidate, crop, or playback step.",
+            ));
+        }
+        let scope = palette_view::Scope::parse(args.scope.as_deref(), args.frame_index)?;
+        let page = palette_view::Page::new(args.offset, args.limit, args.snapshot_id)?;
+        let pixel_scope = match scope {
+            palette_view::Scope::Frame(frame_index) => PaletteScope::Frame { frame_index },
+            palette_view::Scope::SourceSheet => PaletteScope::SourceSheet,
+            palette_view::Scope::Project => {
+                return Err(ToolError::new(
+                    "PROJECT_PALETTE_UNAVAILABLE",
+                    "Project palettes are only available from an enabled desktop workspace.",
+                ));
+            }
+        };
+        let asset_id = args
+            .asset_id
+            .as_deref()
+            .ok_or_else(|| ToolError::new("INVALID_ASSET", "Choose a texture assetId."))?;
+        let snapshot = self.workspace.open(asset_id)?;
+        let id = page.pixels_snapshot(
+            &self.session,
+            &snapshot.asset_id,
+            snapshot.revision,
+            snapshot.dirty,
+            scope,
+        )?;
+        let summary = summarize_palette(&snapshot, pixel_scope)?;
+        let count = summary.colors.len();
+        let (colors, next) = page.select(summary.colors.into_iter(), count)?;
+        data(json!({
+            "assetId": snapshot.asset_id, "revision": snapshot.revision,
+            "source": if snapshot.dirty { "draft" } else { "saved" },
+            "scope": scope.name(), "sourceFrame": scope.source_frame(), "snapshotId": id,
+            "totalPixels": summary.total_pixels, "transparentPixels": summary.transparent_pixels,
+            "distinctVisibleColors": summary.distinct_visible_colors,
+            "colors": colors, "nextOffset": next,
+        }))
+    }
+
     fn inspect(&mut self, args: Inspection) -> ToolResult<Response> {
-        let source = self.workspace.open(&args.asset_id)?;
+        if args.view == View::Palette {
+            return self.inspect_palette(args);
+        }
+        let asset_id = args
+            .asset_id
+            .as_deref()
+            .ok_or_else(|| ToolError::new("INVALID_ASSET", "Choose a texture assetId."))?;
+        let source = self.workspace.open(asset_id)?;
         let candidate = if let Some(id) = &args.proposal_id {
             let proposal = self.proposals.get(id).ok_or_else(|| {
                 ToolError::new("UNKNOWN_PROPOSAL", "No pending proposal with this ID.")
             })?;
-            if proposal.asset_id != args.asset_id {
+            if proposal.asset_id != asset_id {
                 return Err(ToolError::new(
                     "ASSET_MISMATCH",
                     "Proposal is for a different asset.",
@@ -264,6 +338,7 @@ impl State {
         result["proposalId"] = json!(args.proposal_id);
         let mut images = Vec::new();
         match args.view {
+            View::Palette => unreachable!(),
             View::Summary => {}
             View::Animation => {
                 if let Some(animation) = &viewed.animation {
@@ -322,7 +397,7 @@ impl State {
                     images.push(preview::image(&source, region)?);
                     images.push(preview::image(viewed, region)?);
                 } else {
-                    result["diff"] = json!(self.workspace.diff(&args.asset_id)?);
+                    result["diff"] = json!(self.workspace.diff(asset_id)?);
                     let origin = result["diff"]["bounds"]["x"]
                         .as_u64()
                         .zip(result["diff"]["bounds"]["y"].as_u64())
@@ -565,10 +640,22 @@ impl TextureMcp {
     }
 
     #[tool(
-        description = "Inspect a texture's current revision, bounded source PNG region, candidate diff or animation timing. Item rendering reports its availability.",
+        description = "Inspect the current revision, source PNG region, candidate diff, animation timing, or a page of exact RGBA palette counts. Desktop can also read saved project swatches. Item rendering reports its availability.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn inspect_asset(&self, Parameters(args): Parameters<Inspection>) -> CallToolResult {
+        if args.view != View::Palette
+            && (args.scope.is_some()
+                || args.frame_index.is_some()
+                || args.offset.is_some()
+                || args.limit.is_some()
+                || args.snapshot_id.is_some())
+        {
+            return reply(Err(ToolError::new(
+                "INVALID_PALETTE_QUERY",
+                "Palette options require view: palette.",
+            )));
+        }
         self.request(Method::Inspect, args, State::inspect).await
     }
 
@@ -656,6 +743,6 @@ impl TextureMcp {
     router = self.tool_router,
     name = "mc-pixel",
     version = "0.1.0",
-    instructions = "Inspect the revision, propose changes and show the candidate diff and audit. In desktop mode commit_edit only checks status; apply, undo and save in the Workbench. In exclusive headless mode apply after review, and persist only after approval and with disk writes enabled. Tools never write Minecraft animation metadata or launch a game."
+    instructions = "Inspect the revision, propose changes and show the candidate diff and audit. In desktop mode commit_edit only checks status; apply, undo and save in the Workbench. In exclusive headless mode apply after review, and persist only after approval and with disk writes enabled. Palette inspection is read-only. Save favorites only in the Workbench. Tools never write Minecraft animation metadata or launch a game."
 )]
 impl ServerHandler for TextureMcp {}

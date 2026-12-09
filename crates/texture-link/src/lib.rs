@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fmt, future::Future, path::Path};
 
+pub mod palette_view;
+
 #[cfg(windows)]
 mod win;
 

@@ -45,7 +45,7 @@ struct Delta {
     after: [u8; 4],
 }
 
-fn linked(metadata: &Metadata) -> bool {
+pub(crate) fn linked(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -131,7 +131,7 @@ fn existing_file(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > max {
@@ -283,9 +283,15 @@ impl Workspace {
     }
 
     /// Looks up the canonical asset ID in memory without opening it, touching its
-    /// eviction order or checking the disk. None invalidates old revision receipts.
+    /// eviction order or checking the disk.
+    pub fn cached_snapshot(&self, asset_id: &str) -> Option<&Snapshot> {
+        self.documents.get(asset_id).map(|doc| &doc.current)
+    }
+
+    /// None invalidates receipts for an asset that is not currently cached.
     pub fn cached_revision(&self, asset_id: &str) -> Option<u64> {
-        self.documents.get(asset_id).map(|doc| doc.current.revision)
+        self.cached_snapshot(asset_id)
+            .map(|snapshot| snapshot.revision)
     }
 
     pub fn open(&mut self, asset_id: &str) -> Result<Snapshot> {
@@ -476,6 +482,7 @@ impl Document {
             revision,
             width: decoded.width,
             height: decoded.height,
+            source_bit_depth: decoded.source_bit_depth,
             rgba: decoded.rgba,
             writable,
             alpha_writable,
