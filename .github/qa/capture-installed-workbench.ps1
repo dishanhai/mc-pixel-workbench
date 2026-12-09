@@ -141,14 +141,23 @@ try {
     [Windows.Automation.PropertyCondition]::new($I,'1148'),
     [Windows.Automation.PropertyCondition]::new($R,[Windows.Automation.ControlType]::Edit))
   $edit=$picker.FindFirst($T,$editCond)
-  if(!$edit){throw 'No file name field.'}
-  $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($file)
   $openCond=[Windows.Automation.AndCondition]::new(
     [Windows.Automation.PropertyCondition]::new($I,'1'),
     [Windows.Automation.PropertyCondition]::new($R,$button))
   $open=$picker.FindFirst($T,$openCond)
-  if(!$open){throw 'No native Open button.'}
-  $open.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  if($edit -and $open){
+    $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($file)
+    $open.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  } else {
+    $pickerHandle=[IntPtr]$picker.Current.NativeWindowHandle
+    $null=[QaUI]::SetForegroundWindow($pickerHandle)
+    if ([QaUI]::GetForegroundWindow() -ne $pickerHandle -or $pickerHandle -eq [IntPtr]::Zero) {
+      throw 'Cannot target the owned file picker.'
+    }
+    [Windows.Forms.SendKeys]::SendWait('%n')
+    [Windows.Forms.SendKeys]::SendWait($file)
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  }
   $null=WaitFor 'native picker closes after opening the fixture' {
     @([Windows.Automation.AutomationElement]::RootElement.FindAll(
       [Windows.Automation.TreeScope]::Children,$pidFilter) |
