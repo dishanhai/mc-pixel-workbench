@@ -107,7 +107,7 @@ function Stroke {
   finally {[QaUI]::mouse_event(4,0,0,0,[UIntPtr]::Zero)}
 }
 try {
-  $h=WaitFor 'actual native workbench window' { $app.MainWindowHandle }
+  $h=WaitFor 'actual native workbench window' { if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $app.MainWindowHandle } }
   $screen=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
   $null=[QaUI]::MoveWindow($h,($screen.Left+12),($screen.Top+12),[Math]::Min(1200,$screen.Width-24),[Math]::Min(840,$screen.Height-24),$true)
   $null=[QaUI]::SetForegroundWindow($h)
