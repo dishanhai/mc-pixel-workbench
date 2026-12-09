@@ -21,6 +21,8 @@ const MAX_UNDO_PIXELS: usize = 262_144;
 pub struct Workspace {
     root: PathBuf,
     documents: HashMap<String, Document>,
+    recent: VecDeque<String>,
+    next_revision: u64,
     // This file must not be deleted or renamed while any process holds the lock.
     _lock: File,
 }
@@ -190,6 +192,8 @@ impl Workspace {
         Ok(Self {
             root,
             documents: HashMap::new(),
+            recent: VecDeque::new(),
+            next_revision: 0,
             _lock: lock,
         })
     }
@@ -239,20 +243,42 @@ impl Workspace {
 
     fn ensure_open(&mut self, asset_id: &str) -> Result<String> {
         let relative = asset_relative(asset_id)?;
-        if self.documents.contains_key(asset_id) {
-            return Ok(asset_id.to_owned());
-        }
-        let path = existing_file(&self.root, &relative)?;
-        let id = file_relative(&self.root, &path)?;
-        if !self.documents.contains_key(&id) {
-            if self.documents.len() == MAX_OPEN {
-                return Err(Error::Limit(format!(
-                    "At most {MAX_OPEN} textures can be open in one workbench session."
-                )));
+        let id = if self.documents.contains_key(asset_id) {
+            asset_id.to_owned()
+        } else {
+            file_relative(&self.root, &existing_file(&self.root, &relative)?)?
+        };
+        if self.documents.contains_key(&id) {
+            if let Some(index) = self.recent.iter().position(|asset| asset == &id) {
+                self.recent.remove(index);
             }
-            let doc = Document::load(&self.root, id.clone(), 0)?;
+        } else {
+            let evict = if self.documents.len() == MAX_OPEN {
+                let index = self.recent.iter().enumerate()
+                    .filter(|(_, asset)| !self.documents[*asset].current.dirty)
+                    .min_by_key(|(_, asset)| {
+                        let doc = &self.documents[*asset];
+                        !doc.undo.is_empty() || !doc.redo.is_empty()
+                    })
+                    .map(|(index, _)| index)
+                    .ok_or_else(|| Error::Limit(format!(
+                        "All {MAX_OPEN} cached textures have unsaved changes. Save or undo a draft to open another."
+                    )))?;
+                Some(index)
+            } else {
+                None
+            };
+            // Reload a snapshot with a fresh revision even when its bytes haven't changed.
+            // The evicted cache entry may still have an outstanding MCP proposal.
+            let doc = Document::load(&self.root, id.clone(), self.next_revision)?;
+            reserve_revision(&mut self.next_revision)?;
+            if let Some(index) = evict {
+                let asset = self.recent.remove(index).expect("cached asset");
+                self.documents.remove(&asset);
+            }
             self.documents.insert(id.clone(), doc);
         }
+        self.recent.push_back(id.clone());
         Ok(id)
     }
 
@@ -266,8 +292,8 @@ impl Workspace {
         let id = self.ensure_open(asset_id)?;
         let doc = &self.documents[&id];
         doc.check_revision(expected_revision)?;
-        let replacement =
-            Document::load(&self.root, id.clone(), next_revision(expected_revision)?)?;
+        let replacement = Document::load(&self.root, id.clone(), self.next_revision)?;
+        reserve_revision(&mut self.next_revision)?;
         let snapshot = replacement.current.clone();
         self.documents.insert(id, replacement);
         Ok(snapshot)
@@ -309,7 +335,7 @@ impl Workspace {
         doc.check_disk(&self.root)?;
         let deltas = doc.deltas(edits)?;
         if !deltas.is_empty() {
-            doc.current.revision = next_revision(doc.current.revision)?;
+            doc.current.revision = reserve_revision(&mut self.next_revision)?;
             doc.apply(&deltas, true);
             doc.redo.clear();
             doc.undo.push_back(deltas);
@@ -345,7 +371,7 @@ impl Workspace {
         } else {
             !doc.undo.is_empty()
         } {
-            doc.current.revision = next_revision(doc.current.revision)?;
+            doc.current.revision = reserve_revision(&mut self.next_revision)?;
             if forward {
                 let stroke = doc.redo.pop().expect("checked nonempty");
                 doc.apply(&stroke, true);
@@ -413,10 +439,12 @@ impl Workspace {
     }
 }
 
-fn next_revision(revision: u64) -> Result<u64> {
-    revision
+fn reserve_revision(next: &mut u64) -> Result<u64> {
+    let revision = *next;
+    *next = revision
         .checked_add(1)
-        .ok_or_else(|| Error::Limit("Revision counter is full; reopen the workspace.".into()))
+        .ok_or_else(|| Error::Limit("Revision counter is full; reopen the workspace.".into()))?;
+    Ok(revision)
 }
 
 impl Document {

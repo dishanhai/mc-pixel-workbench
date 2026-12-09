@@ -94,6 +94,7 @@ pub struct AssetSummary {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub asset_id: String,
+    /// Opaque revision for the current workspace session, not a per-asset edit count.
     pub revision: u64,
     pub width: u32,
     pub height: u32,

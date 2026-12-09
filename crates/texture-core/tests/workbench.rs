@@ -79,7 +79,7 @@ fn staged_edit_keeps_disk_unchanged_and_returns_a_straight_rgba_crop() {
     assert_eq!(ws.open("crop.png").unwrap().rgba, [171, 19, 22, 0]);
 
     let edited = ws.edit("lamp.png", 0, &edits).unwrap();
-    assert_eq!(edited.revision, 1);
+    assert!(edited.revision > source.revision);
     assert!(edited.can_undo && edited.dirty);
     assert_eq!(fs::read(dir.path().join("lamp.png")).unwrap(), LAMP);
     let diff = ws.diff("lamp.png").unwrap();
@@ -94,12 +94,12 @@ fn staged_edit_keeps_disk_unchanged_and_returns_a_straight_rgba_crop() {
         })
     );
 
-    let saved = ws.save("lamp.png", 1).unwrap();
+    let saved = ws.save("lamp.png", edited.revision).unwrap();
     assert!(!saved.dirty);
     assert_ne!(fs::read(dir.path().join("lamp.png")).unwrap(), LAMP);
     assert_eq!(fs::read(dir.path().join("lamp.png.mcmeta")).unwrap(), META);
-    let reopened = ws.reload("lamp.png", 1).unwrap();
-    assert_eq!(reopened.revision, 2);
+    let reopened = ws.reload("lamp.png", saved.revision).unwrap();
+    assert!(reopened.revision > saved.revision);
     assert_eq!(reopened.rgba, edited.rgba);
     assert!(!reopened.can_undo);
 }
@@ -263,9 +263,15 @@ fn rgb_save_preserves_color_type_and_metadata_round_trip() {
         let kind = bytes.windows(4).position(|b| b == b"pHYs").unwrap();
         bytes[kind - 4..kind + 17].to_vec()
     };
-    ws.edit("panel.png", 0, &[edit(4, 4, [98, 22, 11, 195])])
+    let panel = ws.open("panel.png").unwrap();
+    let panel = ws
+        .edit(
+            "panel.png",
+            panel.revision,
+            &[edit(4, 4, [98, 22, 11, 195])],
+        )
         .unwrap();
-    ws.save("panel.png", 1).unwrap();
+    ws.save("panel.png", panel.revision).unwrap();
     assert_eq!(
         raw_chunk(&fs::read(dir.path().join("panel.png")).unwrap()),
         raw_chunk(PANEL)
@@ -299,7 +305,7 @@ fn indexed_and_16bit_previews_are_read_only() {
         "READ_ONLY"
     );
     assert_eq!(
-        ws.edit("deep.png", 0, &[edit(0, 0, [1, 2, 3, 4])])
+        ws.edit("deep.png", b.revision, &[edit(0, 0, [1, 2, 3, 4])])
             .unwrap_err()
             .code(),
         "READ_ONLY"
@@ -463,4 +469,135 @@ fn invalid_png_does_not_bypass_the_workbench_decoder() {
     place(&dir, "bad_crc.png", &corrupted);
     assert_eq!(ws.open("truncated.png").unwrap_err().code(), "INVALID_PNG");
     assert_eq!(ws.open("bad_crc.png").unwrap_err().code(), "INVALID_PNG");
+}
+
+#[test]
+fn read_only_visits_can_continue_past_the_cache_capacity() {
+    let dir = tempdir().unwrap();
+    place(&dir, "reference.png", PANEL);
+    let mut workspace = Workspace::new(dir.path()).unwrap();
+    let original = workspace.open("reference.png").unwrap();
+    let mut last_revision = original.revision;
+    for index in 0..40 {
+        let asset = format!("panel-{index}.png");
+        place(&dir, &asset, PANEL);
+        let snapshot = workspace.open(&asset).unwrap();
+        assert!(snapshot.revision > last_revision);
+        assert!(!snapshot.dirty);
+        last_revision = snapshot.revision;
+    }
+    let revisited = workspace.open("reference.png").unwrap();
+    assert!(revisited.revision > last_revision);
+    assert_eq!(revisited.rgba, original.rgba);
+    assert_eq!(fs::read(dir.path().join("reference.png")).unwrap(), PANEL);
+}
+
+#[test]
+fn evicted_proposal_does_not_apply_or_save_over_an_external_change() {
+    let (dir, mut workspace) = sample();
+    let original = workspace.open("lamp.png").unwrap();
+    let patch = [edit(0, 0, [250, 40, 9, 255])];
+    assert!(
+        workspace
+            .preview("lamp.png", original.revision, &patch)
+            .unwrap()
+            .dirty
+    );
+    for index in 0..40 {
+        let asset = format!("panel-{index}.png");
+        place(&dir, &asset, PANEL);
+        workspace.open(&asset).unwrap();
+    }
+    place(&dir, "lamp.png", MATCH);
+    let replacement_meta = br#"{"animation":{"frametime":12},"annotation":"external"}"#;
+    place(&dir, "lamp.png.mcmeta", replacement_meta);
+    assert_eq!(
+        workspace
+            .edit("lamp.png", original.revision, &patch)
+            .unwrap_err()
+            .code(),
+        "STALE_REVISION"
+    );
+    assert_eq!(
+        workspace
+            .save("lamp.png", original.revision)
+            .unwrap_err()
+            .code(),
+        "STALE_REVISION"
+    );
+    assert_eq!(fs::read(dir.path().join("lamp.png")).unwrap(), MATCH);
+    assert_eq!(
+        fs::read(dir.path().join("lamp.png.mcmeta")).unwrap(),
+        replacement_meta
+    );
+
+    let current = workspace.open("lamp.png").unwrap();
+    assert!(current.revision > original.revision);
+    assert_eq!(current.animation.unwrap().frames[0].time, 12);
+    let current = workspace
+        .edit("lamp.png", current.revision, &patch)
+        .unwrap();
+    workspace.save("lamp.png", current.revision).unwrap();
+    assert_ne!(fs::read(dir.path().join("lamp.png")).unwrap(), MATCH);
+    assert_eq!(
+        fs::read(dir.path().join("lamp.png.mcmeta")).unwrap(),
+        replacement_meta
+    );
+}
+
+#[test]
+fn cache_preserves_dirty_drafts_even_when_clean_documents_are_evicted() {
+    let (dir, mut workspace) = sample();
+    let original = workspace.open("lamp.png").unwrap();
+    let draft = workspace
+        .edit(
+            "lamp.png",
+            original.revision,
+            &[edit(4, 5, [18, 19, 20, 21])],
+        )
+        .unwrap();
+    for index in 0..40 {
+        let asset = format!("panel-{index}.png");
+        place(&dir, &asset, PANEL);
+        workspace.open(&asset).unwrap();
+    }
+    let retained = workspace.open("lamp.png").unwrap();
+    assert_eq!(retained.revision, draft.revision);
+    assert_eq!(retained.rgba, draft.rgba);
+    assert!(retained.dirty && retained.can_undo);
+    let restored = workspace.undo("lamp.png", retained.revision).unwrap();
+    assert_eq!(restored.rgba, original.rgba);
+    assert!(!restored.dirty);
+    assert_eq!(fs::read(dir.path().join("lamp.png")).unwrap(), LAMP);
+}
+
+#[test]
+fn all_dirty_cache_requires_explicit_save_or_undo_before_loading_another_asset() {
+    let dir = tempdir().unwrap();
+    let mut workspace = Workspace::new(dir.path()).unwrap();
+    let mut revisions = Vec::new();
+    for index in 0..32 {
+        let asset = format!("panel-{index}.png");
+        place(&dir, &asset, PANEL);
+        let snapshot = workspace.open(&asset).unwrap();
+        let dirty = workspace
+            .edit(&asset, snapshot.revision, &[edit(1, 1, [19, 18, 17, 16])])
+            .unwrap();
+        assert!(dirty.dirty);
+        revisions.push(dirty.revision);
+    }
+    place(&dir, "next.png", PANEL);
+    assert_eq!(
+        workspace.open("next.png").unwrap_err().code(),
+        "LIMIT_EXCEEDED"
+    );
+    assert_eq!(
+        workspace.open("panel-1.png").unwrap().revision,
+        revisions[1]
+    );
+    assert_eq!(fs::read(dir.path().join("panel-0.png")).unwrap(), PANEL);
+    workspace.save("panel-0.png", revisions[0]).unwrap();
+    assert!(workspace.open("next.png").is_ok());
+    assert!(workspace.open("panel-1.png").unwrap().dirty);
+    assert_ne!(fs::read(dir.path().join("panel-0.png")).unwrap(), PANEL);
 }
