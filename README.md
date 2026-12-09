@@ -18,3 +18,26 @@ Windows 优先的 Minecraft Java 版像素材质编辑器。独立于 GTSH，不
 2. PNG 与 `.png.mcmeta` 保持 Minecraft 的原生格式。保存前检测磁盘变化；不支持保真编辑的格式不得静默转换。
 3. 区分完全重复、像素相同、时序相同和疑似混素；审计只报告有证据的问题，不自动删素材。
 4. 静态或近似预览不等于 Forge 游戏渲染。实际物品 renderer 是后续可选集成，默认不启动游戏。
+
+## 在 Windows 上运行
+
+在仓库根目录运行 `cargo test --locked --workspace` 验证内核和 MCP。源码构建需要 Rust 工具链和 Node.js 24；桌面还需要 Windows C++ 构建工具与 WebView2。
+
+```powershell
+cd apps/desktop
+npm ci
+npm run tauri dev
+```
+
+在工作台中选择资源包目录。试用时建议先复制 `fixtures/sample-pack`，然后打开副本。画笔与橡皮只修改草稿，明确保存才改 PNG。
+
+## 本地 MCP
+
+```powershell
+cargo build --locked -p texture-cli
+.\target\debug\mc-pixel.exe mcp --headless 'D:\Minecraft\MyPack-Copy'
+```
+
+把可执行文件与参数分别填入客户端的本地 stdio MCP 配置。默认只能预览或修改内存草稿；需要明确落盘时才加 `--allow-save`。请给 GUI 和 MCP 选择相同的资源包根，不要在编辑中改用子目录另开会话。首版同一目录的 GUI 和 MCP 不可同时打开，不会另启服务。详见 [Skill](skills/minecraft-texture/SKILL.md)。
+
+[Windows 验收清单](docs/windows-acceptance.md)
