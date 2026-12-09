@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["crates/texture-core", "crates/texture-cli"]
+members = ["crates/texture-core", "crates/texture-cli", "crates/texture-link"]
 exclude = ["apps/desktop/src-tauri"]

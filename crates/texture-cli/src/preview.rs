@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rmcp::model::ContentBlock;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use texture_core::{Rect, Snapshot, png_region};
 
@@ -10,7 +10,7 @@ use crate::mcp::{ToolError, ToolResult};
 pub(crate) const IMAGE_EDGE: u32 = 96;
 const MAX_PIXELS_IN_EVIDENCE: usize = 16;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Region {
     pub x: u32,

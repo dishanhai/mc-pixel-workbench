@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import { api, native, normalizeFailure } from "./api.ts";
-import type { Diff, Failure, PixelEdit, Point, Project, RGBA, Snapshot } from "./api.ts";
+import type { Diff, Failure, McpState, PixelEdit, Point, Project, ProposalDetail, RGBA, Snapshot } from "./api.ts";
 import { Icon, Mark } from "./icons.tsx";
 import { PixelCanvas, PreviewTile } from "./PixelCanvas.tsx";
 import type { Tool } from "./PixelCanvas.tsx";
 import { cssRgb, fitFrame } from "./pixels.ts";
+import { McpDock } from "./McpDock.tsx";
+import { candidatePreview, stepForEdit } from "./mcp-preview.ts";
 
 const tools = [
   { id: "pen", name: "铅笔", key: "B" }, { id: "erase", name: "橡皮", key: "E" },
@@ -23,11 +26,14 @@ const labels: Record<string, string> = {
   DIRTY_BUFFER: "还有未保存的笔触。先保存，或通过“从磁盘重载”明确放弃。",
   READ_ONLY: "此 PNG 的格式暂不支持保真写入。",
   NO_BRIDGE: "请打开桌面客户端。浏览器预览没有本地读写能力。",
+  DESKTOP_LINK_BUSY: "另一个像素工坊实例已占用本机联动入口。退出那个实例后再试。",
+  STALE_LINK_SESSION: "当前工作区会话已更换，请重新连接 MCP 客户端。",
 };
 const fileName = (path: string) => path.split("/").at(-1) ?? path;
 const number = new Intl.NumberFormat("zh-CN");
 const byteSize = (bytes: number) => bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " KB";
 const PAGE_SIZE = 120;
+const EMPTY_MCP: McpState = { enabled: false, listening: false, seenCli: false, error: null, proposals: [] };
 
 export function App() {
   const [project, setProject] = useState<Project | null>(null);
@@ -48,6 +54,17 @@ export function App() {
   const [busy, setBusy] = useState("");
   const [confirm, setConfirm] = useState<"reload" | "exit" | null>(null);
   const [inspect, setInspect] = useState(false);
+  const [showMcp, setShowMcp] = useState(false);
+  const [mcp, setMcp] = useState<McpState>(EMPTY_MCP);
+  const [proposalDetail, setProposalDetail] = useState<ProposalDetail | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const mcpRefresh = useRef(0);
+  const selectedProposal = proposalDetail && mcp.proposals.find(p => p.proposalId === proposalDetail.proposal.proposalId);
+  const activePreview = Boolean(previewing && selectedProposal?.state === "proposal" &&
+    selectedProposal.assetId === doc?.assetId && selectedProposal.baseRevision === doc?.revision);
+  const canvasDoc = useMemo(() => doc && activePreview && proposalDetail ? candidatePreview(doc, proposalDetail.edits) : doc,
+    [doc, activePreview, proposalDetail]);
+  const pendingMcp = mcp.proposals.filter(entry => entry.state === "proposal").length;
   const frameRegions = useMemo(() => doc?.animation?.frames.map((_, index) =>
     fitFrame(doc.width, doc.height, doc.animation, index)) ?? [], [doc]);
   const working = useRef(false);
@@ -76,6 +93,7 @@ export function App() {
   }
 
   function newTexture(next: Snapshot | null) {
+    setPreviewing(false);
     setDoc(next);
     setBaseline(next);
     setDiff(null);
@@ -87,6 +105,8 @@ export function App() {
   }
 
   function acceptProject(next: Project) {
+    setProposalDetail(null);
+    setPreviewing(false);
     setProject(next);
     setQuery("");
     setPage(0);
@@ -153,6 +173,8 @@ export function App() {
     void run("关闭工作区", async () => {
       await api.closeWorkspace();
       setProject(null);
+      setProposalDetail(null);
+      setMcp(EMPTY_MCP);
       setQuery("");
       setPage(0);
       newTexture(null);
@@ -177,10 +199,75 @@ export function App() {
     });
   };
   const commit = (edits: PixelEdit[]) => mutate("笔触", snapshot => api.edit(snapshot, edits));
-  const undo = () => { if (doc?.canUndo) void mutate("撤销", api.undo); };
-  const redo = () => { if (doc?.canRedo) void mutate("重做", api.redo); };
-  const save = () => { if (doc?.writable && doc.dirty) void mutate("保存文件", api.save, true); };
+  const undo = () => { if (!activePreview && doc?.canUndo) void mutate("撤销", api.undo); };
+  const redo = () => { if (!activePreview && doc?.canRedo) void mutate("重做", api.redo); };
+  const save = () => { if (!activePreview && doc?.writable && doc.dirty) void mutate("保存文件", api.save, true); };
   const reload = () => { if (doc?.dirty) setConfirm("reload"); else void mutate("从磁盘重载", api.reload, true); };
+
+  function refreshMcp() {
+    if (!native) return;
+    const id = ++mcpRefresh.current;
+    void api.mcpState().then(state => {
+      if (id === mcpRefresh.current) setMcp(state);
+    }).catch(error => {
+      if (id === mcpRefresh.current) setMcp({ ...EMPTY_MCP, error: normalizeFailure(error).message });
+    });
+  }
+
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    const listener = listen("mcp-inbox-changed", () => { if (active) refreshMcp(); });
+    void listener.then(() => { if (active) refreshMcp(); })
+      .catch(error => { if (active) setMcp({ ...EMPTY_MCP, error: normalizeFailure(error).message }); });
+    return () => {
+      active = false;
+      mcpRefresh.current++;
+      void listener.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, []);
+
+  function toggleMcp() {
+    void run(mcp.enabled ? "关闭 MCP 联动" : "开启 MCP 联动", async () => {
+      const next = await api.setMcpEnabled(!mcp.enabled);
+      mcpRefresh.current++;
+      setMcp(next);
+      setProposalDetail(null);
+      setPreviewing(false);
+      setStatus(next.enabled ? "当前工作区允许 MCP 查看和提案" : "MCP 联动已关闭");
+    });
+  }
+
+  function selectProposal(proposalId: string) {
+    void run("读取 MCP 候选", async () => {
+      setProposalDetail(await api.mcpProposal(proposalId));
+      setPreviewing(false);
+      refreshMcp();
+    });
+  }
+
+  function mcpPreview() {
+    if (activePreview) { setPreviewing(false); return; }
+    if (!doc || !proposalDetail?.edits[0]) return;
+    setPlaying(false);
+    setStep(stepForEdit(doc, proposalDetail.edits[0]));
+    setPreviewing(true);
+  }
+
+  function applyMcp() {
+    if (!selectedProposal || !doc || selectedProposal.state !== "proposal") return;
+    void mutate("采纳 MCP 候选到草稿", snapshot => api.applyProposal(snapshot, selectedProposal.proposalId))
+      .then(ok => { if (ok) setPreviewing(false); });
+  }
+
+  function rejectMcp() {
+    if (!selectedProposal || selectedProposal.state !== "proposal") return;
+    void run("拒绝 MCP 候选", async () => {
+      await api.rejectProposal(selectedProposal.proposalId);
+      setPreviewing(false);
+      setStatus("已拒绝 MCP 候选，文件未改动");
+    });
+  }
 
   useEffect(() => {
     if (confirm && dialog.current && !dialog.current.open) dialog.current.showModal();
@@ -236,7 +323,7 @@ export function App() {
   }, [doc?.animation, previewStep, playing]);
 
   const name = doc && fileName(doc.assetId);
-  const canSave = Boolean(doc?.dirty && doc.writable) && !busy;
+  const canSave = Boolean(doc?.dirty && doc.writable) && !busy && !activePreview;
   const count = diff?.revision === doc?.revision ? diff?.changedPixels : undefined;
   const diskConflict = failure?.code === "EXTERNAL_CHANGE" || failure?.code === "STALE_REVISION";
   const notice = failure && (labels[failure.code] ?? failure.message);
@@ -247,6 +334,11 @@ export function App() {
     <header className="project-bar">
       <div className="brand"><Mark/><div><h1>像素工坊</h1><span>MINECRAFT TEXTURE WORKBENCH</span></div></div>
       <div className="project-actions">
+        <button className="btn mcp-toggle" aria-pressed={showMcp} onClick={() => {
+          if (showMcp) setPreviewing(false);
+          setShowMcp(!showMcp);
+          if (!showMcp) refreshMcp();
+        }}>MCP {pendingMcp > 0 && <span className="mcp-badge">{pendingMcp}</span>}</button>
         <button className="btn" disabled={Boolean(busy)} onClick={pickWorkspace}><Icon name="folder"/> 工作区</button>
         <button className="btn" title="Ctrl+O" disabled={Boolean(busy)} onClick={pickPng}><Icon name="file"/> 打开 PNG</button>
         <button className="btn primary" title="Ctrl+S" disabled={!canSave} onClick={save}><Icon name="save"/> 保存</button>
@@ -288,8 +380,8 @@ export function App() {
             {doc?.dirty && <span className="dirty-point" title="未保存"/>}
           </div>
           <div className="editor-actions">
-            <button className="icon-btn" aria-label="撤销" title="撤销 · Ctrl+Z" disabled={!doc?.canUndo || Boolean(busy)} onClick={undo}><Icon name="undo"/></button>
-            <button className="icon-btn" aria-label="重做" title="重做 · Ctrl+Shift+Z" disabled={!doc?.canRedo || Boolean(busy)} onClick={redo}><Icon name="redo"/></button>
+            <button className="icon-btn" aria-label="撤销" title="撤销 · Ctrl+Z" disabled={!doc?.canUndo || Boolean(busy) || activePreview} onClick={undo}><Icon name="undo"/></button>
+            <button className="icon-btn" aria-label="重做" title="重做 · Ctrl+Shift+Z" disabled={!doc?.canRedo || Boolean(busy) || activePreview} onClick={redo}><Icon name="redo"/></button>
             <button className="icon-btn" aria-label="从磁盘重载" title="从磁盘重载" disabled={!doc || Boolean(busy)} onClick={reload}><Icon name="reload"/></button>
             <button className="icon-btn inspector-toggle" aria-label="查看检查器" aria-pressed={inspect} onClick={() => setInspect(!inspect)}><Icon name="diff"/></button>
           </div>
@@ -299,7 +391,13 @@ export function App() {
           {diskConflict && <button className="btn compact" onClick={reload}>检查并重载</button>}
           <button className="icon-btn" aria-label="关闭提示" onClick={() => setFailure(null)}><Icon name="close"/></button>
         </div>}
-        {doc && region ? <>
+
+        {showMcp && <McpDock state={mcp} detail={proposalDetail} doc={doc}
+          busy={Boolean(busy)} workspace={Boolean(project)} previewing={activePreview}
+          onClose={() => { setShowMcp(false); setPreviewing(false); }}
+          onToggle={toggleMcp} onSelect={selectProposal} onFocus={openAsset} onPreview={mcpPreview}
+          onApply={applyMcp} onReject={rejectMcp}/>}
+        {doc && canvasDoc && region ? <>
           <div className="tool-strip" role="group" aria-label="编辑工具">
             {tools.map(item => <button key={item.id} className="tool-btn"
               aria-pressed={tool === item.id} title={item.name + " · " + item.key}
@@ -315,8 +413,11 @@ export function App() {
             </label>
           </div>
           {!doc.writable && <p className="read-only"><Icon name="lock"/> {doc.readOnlyReason ?? "此 PNG 只能查看，不会转换或写入。"}</p>}
-          <PixelCanvas key={doc.assetId} doc={doc} region={region} tool={tool} color={color}
-            changeBounds={comparison && diff?.revision === doc.revision ? diff?.bounds ?? null : null}
+
+          {activePreview && <p className="mcp-preview-banner" role="status"><Icon name="diff"/> MCP 候选预览 · 未写入画布或磁盘</p>}
+          <PixelCanvas key={doc.assetId} doc={canvasDoc} region={region} tool={tool} color={color}
+            changeBounds={activePreview ? selectedProposal?.diff.bounds ?? null
+              : comparison && diff?.revision === doc.revision ? diff?.bounds ?? null : null}
             busy={Boolean(busy)} onCommit={commit} onPoint={setPoint} onSample={setColor}
             onStroke={value => { live.current.stroke = value; }}/>
           {doc.animationError && <p className="read-only" role="status">动画元数据不可用：{doc.animationError}</p>}
@@ -404,5 +505,5 @@ export function App() {
 
 function recordStatus(doc: Snapshot | null) {
   if (!doc) return "尚未打开材质";
-  return "r" + doc.revision + "  /  " + (doc.writable ? doc.dirty ? "未保存" : "磁盘一致" : "只读");
+  return "r" + doc.revision + "  /  " + (doc.writable ? doc.dirty ? "未保存" : "无未保存改动" : "只读");
 }

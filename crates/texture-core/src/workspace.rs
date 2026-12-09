@@ -282,6 +282,12 @@ impl Workspace {
         Ok(id)
     }
 
+    /// Looks up the canonical asset ID in memory without opening it, touching its
+    /// eviction order or checking the disk. None invalidates old revision receipts.
+    pub fn cached_revision(&self, asset_id: &str) -> Option<u64> {
+        self.documents.get(asset_id).map(|doc| doc.current.revision)
+    }
+
     pub fn open(&mut self, asset_id: &str) -> Result<Snapshot> {
         let id = self.ensure_open(asset_id)?;
         Ok(self.documents[&id].current.clone())

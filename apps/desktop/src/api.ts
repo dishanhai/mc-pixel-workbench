@@ -34,6 +34,23 @@ export type Diff = {
   bounds: Region | null;
 };
 export type Failure = { code: string; message: string };
+export type Proposal = {
+  proposalId: string;
+  assetId: string;
+  baseRevision: number;
+  revision: number | null;
+  state: "proposal" | "draft" | "rejected" | "stale" | "saved";
+  saved: boolean;
+  diff: {
+    changedPixels: number;
+    visibleChangedPixels: number;
+    bounds: Region;
+    pixels: (Point & { before: RGBA; after: RGBA; visible: boolean })[];
+    pixelsTruncated: boolean;
+  };
+};
+export type McpState = { enabled: boolean; listening: boolean; seenCli: boolean; error: string | null; proposals: Proposal[] };
+export type ProposalDetail = { proposal: Proposal; edits: PixelEdit[] };
 
 export const native = isTauri();
 export function normalizeFailure(value: unknown): Failure {
@@ -57,4 +74,9 @@ export const api = {
   reload: (doc: Snapshot) => invoke<Snapshot>("reload_texture", args(doc)),
   save: (doc: Snapshot) => invoke<Snapshot>("save_texture", args(doc)),
   diff: (assetId: string) => invoke<Diff>("diff_texture", { assetId }),
+  mcpState: () => invoke<McpState>("mcp_state"),
+  setMcpEnabled: (enabled: boolean) => invoke<McpState>("set_mcp_enabled", { enabled }),
+  mcpProposal: (proposalId: string) => invoke<ProposalDetail>("mcp_proposal", { proposalId }),
+  applyProposal: (doc: Snapshot, proposalId: string) => invoke<Snapshot>("apply_mcp_proposal", { ...args(doc), proposalId }),
+  rejectProposal: (proposalId: string) => invoke<void>("reject_mcp_proposal", { proposalId }),
 };

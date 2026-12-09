@@ -59,6 +59,16 @@ cargo build --locked -p texture-cli
 .\target\debug\mc-pixel.exe mcp --headless 'D:\Minecraft\MyPack-Copy'
 ```
 
-把可执行文件与参数分别填入客户端的本地 stdio MCP 配置。默认只能预览或修改内存草稿；需要明确落盘时才加 `--allow-save`。请给 GUI 和 MCP 选择相同的资源包根，不要在编辑中改用子目录另开会话。首版同一目录的 GUI 和 MCP 不可同时打开，不会另启服务。详见 [Skill](skills/minecraft-texture/SKILL.md)。
+无界面模式独占资源包，默认只能预览或修改内存草稿；需要明确落盘时才加 `--allow-save`。请勿在 GUI 编辑时改用子目录绕过工作区锁。
+
+二阶段在 Windows 支持桌面联动：打开要编辑的资源包目录，在工作台的 **MCP** 面板授权这个目录，再把下面的命令配置到客户端的本地 stdio MCP。
+
+```powershell
+.\target\debug\mc-pixel.exe mcp --desktop 'D:\Minecraft\MyPack-Copy'
+```
+
+客户端可以看当前草稿，并给一个材质发像素提案。提案显示在工作台的待审列表，只有用户能在桌面采纳、拒绝，并另行保存。关闭授权或切换项目后，旧客户端需重连；不会自动改用无界面模式。整包审计仍使用显式 `--headless`，先关闭这个目录在桌面的工作区。
+
+详见 [MCP Skill](skills/minecraft-texture/SKILL.md) 和 [联动验收清单](docs/desktop-mcp-acceptance.md)。
 
 [Windows 验收清单](docs/windows-acceptance.md)

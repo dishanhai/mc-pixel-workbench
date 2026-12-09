@@ -62,8 +62,12 @@ struct Client {
 
 impl Client {
     fn new(pack: &Pack, allow_save: bool) -> Self {
+        Self::with_mode(pack, "--headless", allow_save)
+    }
+
+    fn with_mode(pack: &Pack, mode: &str, allow_save: bool) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_mc-pixel"));
-        cmd.args(["mcp", "--headless"])
+        cmd.args(["mcp", mode])
             .arg(&pack.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -371,4 +375,299 @@ fn external_metadata_blocks_save_and_second_server_cannot_own_workspace() {
     assert_eq!(fs::read(&pack.metadata).unwrap(), external);
     client.stop();
     Client::new(&pack, false).stop();
+}
+
+#[cfg(windows)]
+mod desktop_link {
+    use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use texture_link::{DesktopServer, LinkError, Method, Request, workspace_key};
+
+    const ASSET: &str = "assets/test_pack/textures/item/coil.png";
+
+    #[derive(Default)]
+    struct State {
+        requests: Mutex<Vec<Method>>,
+        session_changed: AtomicBool,
+        gui_applied: AtomicBool,
+        gui_stale: AtomicBool,
+    }
+
+    struct TestServer {
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start(key: String, state: Arc<State>) -> Self {
+            let (ready_tx, ready) = mpsc::sync_channel(1);
+            let (stop, ended) = tokio::sync::oneshot::channel();
+            let thread = thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let server = match DesktopServer::bind() {
+                            Ok(server) => {
+                                ready_tx.send(Ok(())).unwrap();
+                                server
+                            }
+                            Err(error) => {
+                                ready_tx.send(Err(error)).unwrap();
+                                return;
+                            }
+                        };
+                        tokio::select! {
+                            _ = ended => {},
+                            result = server.run(move |request| {
+                                let key = key.clone();
+                                let state = Arc::clone(&state);
+                                async move { handle(request, &key, &state) }
+                            }) => panic!("Reader ended before the test stopped it: {result:?}"),
+                        }
+                    });
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap()
+                .expect("Cannot bind the test endpoint; close an existing Workbench link before running this test");
+            Self {
+                stop: Some(stop),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = self.stop.take().unwrap().send(());
+            let _ = self.thread.take().unwrap().join();
+        }
+    }
+
+    fn handle(request: Request, key: &str, state: &State) -> texture_link::Result<Value> {
+        request.require_workspace(Some(key))?;
+        state.requests.lock().unwrap().push(request.method);
+        let session = if state.session_changed.load(Ordering::SeqCst) {
+            "fixture_second"
+        } else {
+            "fixture_first"
+        };
+        if request.method == Method::Probe {
+            assert_eq!(request.params, json!({}));
+            return Ok(json!({"data": {"mode": "desktop", "workspaceSession": session}}));
+        }
+        if request.params["workspaceSession"] != session {
+            return Err(LinkError::new(
+                "STALE_LINK_SESSION",
+                "Reconnect to the current Workbench session.",
+            ));
+        }
+        let result = match request.method {
+            Method::List => json!({
+                "data": {
+                    "assets":[{"assetId":ASSET,"sizeBytes":100}],"nextOffset":null,
+                    "mode":"desktop","diskSaveEnabled":false
+                }
+            }),
+            Method::Inspect => {
+                let id = request.params["assetId"].as_str().unwrap();
+                let data = json!({"assetId": id, "revision": 7, "images": ["source_region"]});
+                match id {
+                    "invalid-image" => json!({"data": data, "images": ["A".repeat(65_537)]}),
+                    "private" => json!({"data": {"assetId": "D:\\test-private\\fixture.png"}}),
+                    "leaked-token" => json!({"data": {"proposalId": format!("p_{session}_1")}}),
+                    "leaked-key" => json!({"data": {"details": key}}),
+                    _ => json!({"data":data,"images":[PNG]}),
+                }
+            }
+            Method::Audit => {
+                assert_eq!(request.params["proposalId"], "fixture-proposal");
+                json!({"data": {"scope":"candidate_local","findings":[],"findingCount":0}})
+            }
+            Method::Propose => {
+                assert_eq!(request.params["baseRevision"], 7);
+                assert_eq!(
+                    request.params["edits"],
+                    json!([{"x":1,"y":2,"rgba":[255,48,9,255]}])
+                );
+                json!({"data": {"proposalId":"fixture-proposal","assetId":ASSET,"state":"proposal","saved":false}})
+            }
+            Method::ProposalStatus => {
+                assert_eq!(
+                    request.params,
+                    json!({"workspaceSession":session,"proposalId":"fixture-proposal"})
+                );
+                let applied = state.gui_applied.load(Ordering::SeqCst);
+                let status = if state.gui_stale.load(Ordering::SeqCst) {
+                    "stale"
+                } else if applied {
+                    "draft"
+                } else {
+                    "proposal"
+                };
+                json!({"data": {"proposalId":"fixture-proposal","state":status,"saved":false}})
+            }
+            Method::Probe => unreachable!(),
+        };
+        Ok(result)
+    }
+
+    fn failed_start(pack: &Pack, extra: &[&str]) -> String {
+        let result = Command::new(env!("CARGO_BIN_EXE_mc-pixel"))
+            .args(["mcp", "--desktop"])
+            .arg(&pack.root)
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(result.stdout.is_empty(), "non-MCP output on stdout");
+        String::from_utf8(result.stderr).unwrap()
+    }
+
+    #[test]
+    fn desktop_stdio_forwards_only_safe_operations_through_the_real_pipe() {
+        let pack = Pack::new("gui-pipe");
+        let other_pack = Pack::new("different-gui-root");
+        let key = workspace_key(&pack.root).unwrap();
+        let gui_authority = texture_core::Workspace::new(&pack.root).unwrap();
+        let state = Arc::new(State::default());
+        let server = TestServer::start(key, Arc::clone(&state));
+        let mut client = Client::with_mode(&pack, "--desktop", false);
+        let listing = client.request("tools/list", json!({}));
+        let tools = listing["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        let commit = tools
+            .iter()
+            .find(|tool| tool["name"] == "commit_edit")
+            .unwrap();
+        assert_eq!(commit["annotations"]["readOnlyHint"], true);
+        assert_eq!(commit["annotations"]["destructiveHint"], false);
+        let id = client.asset();
+        assert_eq!(id, ASSET);
+
+        let inspect = client.tool("inspect_asset", json!({"assetId":id,"view":"region"}));
+        assert_eq!(inspect["structuredContent"]["revision"], 7);
+        assert_eq!(inspect["content"][1]["mimeType"], "image/png");
+        assert_eq!(inspect["content"][1]["data"], PNG);
+        assert!(!inspect.to_string().contains("fixture_first"));
+        error(
+            &client.tool(
+                "inspect_asset",
+                json!({"assetId":"private", "view":"region"}),
+            ),
+            "INVALID_DESKTOP_RESPONSE",
+        );
+        error(
+            &client.tool(
+                "inspect_asset",
+                json!({"assetId":"invalid-image", "view":"region"}),
+            ),
+            "INVALID_DESKTOP_RESPONSE",
+        );
+
+        for asset in ["leaked-token", "leaked-key"] {
+            let result = client.tool("inspect_asset", json!({"assetId":asset}));
+            error(&result, "INVALID_DESKTOP_RESPONSE");
+            assert!(!result.to_string().contains("fixture_first"));
+        }
+        error(
+            &client.tool("audit_assets", json!({})),
+            "DESKTOP_AUDIT_REQUIRES_ASSET",
+        );
+        assert!(!state.requests.lock().unwrap().contains(&Method::Audit));
+        let oversized = vec![json!({"x":1,"y":2,"rgba":[255,48,9,255]}); 513];
+        error(
+            &client.tool(
+                "propose_edit",
+                json!({
+                    "assetId":id,"baseRevision":7,"edits":oversized
+                }),
+            ),
+            "INVALID_EDITS",
+        );
+        let proposal = client.tool(
+            "propose_edit",
+            json!({
+                "assetId":id,"baseRevision":7,"edits":[{"x":1,"y":2,"rgba":[255,48,9,255]}]
+            }),
+        );
+        assert_eq!(proposal["structuredContent"]["state"], "proposal");
+        assert_eq!(proposal["structuredContent"]["saved"], false);
+        let audit = client.tool(
+            "audit_assets",
+            json!({"assetId":id,"proposalId":"fixture-proposal"}),
+        );
+        assert_eq!(audit["structuredContent"]["scope"], "candidate_local");
+        for target in ["draft", "disk", "undo"] {
+            let status = client.tool(
+                "commit_edit",
+                json!({"proposalId":"fixture-proposal","target":target}),
+            );
+            let result = &status["structuredContent"];
+            assert_eq!(result["state"], "proposal", "{status}");
+            assert_eq!(result["requestedTarget"], target);
+            assert_eq!(result["requiresGuiAction"], true);
+            assert_eq!(result["mutatedByTool"], false);
+            assert_eq!(result["saved"], false);
+        }
+        state.gui_applied.store(true, Ordering::SeqCst);
+        let status = client.tool(
+            "commit_edit",
+            json!({"proposalId":"fixture-proposal","target":"draft"}),
+        );
+        assert_eq!(status["structuredContent"]["state"], "draft");
+        assert_eq!(status["structuredContent"]["requiresGuiAction"], false);
+
+        state.gui_stale.store(true, Ordering::SeqCst);
+        let stale_proposal = client.tool(
+            "commit_edit",
+            json!({"proposalId":"fixture-proposal","target":"disk"}),
+        );
+        assert_eq!(stale_proposal["structuredContent"]["state"], "stale");
+        assert_eq!(
+            stale_proposal["structuredContent"]["requiresGuiAction"],
+            false
+        );
+        assert_eq!(stale_proposal["structuredContent"]["saved"], false);
+        let no_match = failed_start(&other_pack, &[]);
+        assert!(no_match.contains("NO_MATCHING_WORKSPACE"), "{no_match}");
+        assert!(!other_pack.root.join(".mc-pixel-workspace.lock").exists());
+        assert!(failed_start(&pack, &["--allow-save"]).contains("does not accept write flags"));
+        state.session_changed.store(true, Ordering::SeqCst);
+        let stale = client.tool("list_assets", json!({}));
+        error(&stale, "STALE_LINK_SESSION");
+        assert_eq!(
+            state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&method| *method == Method::Probe)
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&method| *method == Method::Propose)
+                .count(),
+            1
+        );
+
+        client.stop();
+        drop(server);
+        let disconnected = failed_start(&other_pack, &[]);
+        assert!(disconnected.contains("GUI_UNAVAILABLE"), "{disconnected}");
+        assert!(!other_pack.root.join(".mc-pixel-workspace.lock").exists());
+        drop(gui_authority);
+        pack.original();
+        other_pack.original();
+    }
 }

@@ -476,7 +476,12 @@ fn read_only_visits_can_continue_past_the_cache_capacity() {
     let dir = tempdir().unwrap();
     place(&dir, "reference.png", PANEL);
     let mut workspace = Workspace::new(dir.path()).unwrap();
+    assert_eq!(workspace.cached_revision("reference.png"), None);
     let original = workspace.open("reference.png").unwrap();
+    assert_eq!(
+        workspace.cached_revision("reference.png"),
+        Some(original.revision)
+    );
     let mut last_revision = original.revision;
     for index in 0..40 {
         let asset = format!("panel-{index}.png");
@@ -486,8 +491,17 @@ fn read_only_visits_can_continue_past_the_cache_capacity() {
         assert!(!snapshot.dirty);
         last_revision = snapshot.revision;
     }
+    assert_eq!(workspace.cached_revision("reference.png"), None);
+    assert_eq!(
+        workspace.cached_revision("panel-39.png"),
+        Some(last_revision)
+    );
     let revisited = workspace.open("reference.png").unwrap();
     assert!(revisited.revision > last_revision);
+    assert_eq!(
+        workspace.cached_revision("reference.png"),
+        Some(revisited.revision)
+    );
     assert_eq!(revisited.rgba, original.rgba);
     assert_eq!(fs::read(dir.path().join("reference.png")).unwrap(), PANEL);
 }

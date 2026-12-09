@@ -1,5 +1,7 @@
 use std::{
     collections::HashMap,
+    fmt,
+    path::Path,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,20 +13,30 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use texture_core::{PixelEdit, Workspace, audit_snapshot};
+use texture_link::Method;
 use tokio::sync::Mutex;
 
-use crate::preview::{self, Region};
+use crate::{
+    desktop::{self, Desktop},
+    preview::{self, Region},
+};
 
 const MAX_EDITS: usize = 4096;
 const MAX_PROPOSALS: usize = 48;
 
 #[derive(Clone)]
 pub(crate) struct TextureMcp {
-    state: Arc<Mutex<State>>,
+    backend: Backend,
     tool_router: ToolRouter<Self>,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Headless(Arc<Mutex<State>>),
+    Desktop(Arc<Desktop>),
 }
 
 struct State {
@@ -42,7 +54,7 @@ struct Proposal {
     applied: Option<u64>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AssetList {
     /// Optional case-insensitive substring of the asset ID.
@@ -52,7 +64,7 @@ struct AssetList {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema, Default, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, JsonSchema, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum View {
     #[default]
@@ -63,7 +75,7 @@ enum View {
     Item,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Inspection {
     asset_id: String,
@@ -77,7 +89,7 @@ struct Inspection {
     step: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SetPixel {
     x: u32,
@@ -85,16 +97,16 @@ struct SetPixel {
     rgba: [u8; 4],
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Propose {
     asset_id: String,
     base_revision: u64,
-    /// 1–4096 source-sheet pixel updates, with a coordinate at most once.
+    /// Source-sheet pixel updates, one entry per coordinate. Maximum 512 in desktop mode or 4096 in headless mode.
     edits: Vec<SetPixel>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Audit {
     /// Restrict to this asset; omitted to audit the selected pack.
@@ -106,7 +118,7 @@ struct Audit {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema, Default)]
+#[derive(Deserialize, Serialize, JsonSchema, Default, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Target {
     #[default]
@@ -115,28 +127,37 @@ enum Target {
     Undo,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Commit {
     proposal_id: String,
-    /// draft applies (no disk); disk persists an applied proposal; undo reverts an unsaved proposal.
+    /// Desktop: the intended GUI action to check, never performed by the tool. Headless: draft, disk or undo the proposal.
     #[serde(default)]
     target: Target,
 }
 
+#[derive(Debug)]
 pub(crate) struct ToolError {
-    code: &'static str,
+    code: String,
     message: String,
 }
 
 impl ToolError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
         }
     }
 }
+
+impl fmt::Display for ToolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ToolError {}
 
 impl From<texture_core::Error> for ToolError {
     fn from(error: texture_core::Error) -> Self {
@@ -145,7 +166,7 @@ impl From<texture_core::Error> for ToolError {
 }
 
 pub(crate) type ToolResult<T> = Result<T, ToolError>;
-type Response = (Value, Vec<ContentBlock>);
+pub(crate) type Response = (Value, Vec<ContentBlock>);
 
 fn reply(result: ToolResult<Response>) -> CallToolResult {
     match result {
@@ -485,15 +506,53 @@ impl TextureMcp {
             .unwrap_or_default()
             .as_nanos();
         Self {
-            state: Arc::new(Mutex::new(State {
+            backend: Backend::Headless(Arc::new(Mutex::new(State {
                 workspace,
                 allow_save,
                 proposals: HashMap::new(),
                 session: format!("{:x}_{started:x}", std::process::id()),
                 sequence: 0,
-            })),
+            }))),
             tool_router: Self::tool_router(),
         }
+    }
+
+    pub(crate) async fn connect(root: &Path) -> ToolResult<Self> {
+        let mut tool_router = Self::tool_router();
+        let commit = &mut tool_router
+            .map
+            .get_mut("commit_edit")
+            .expect("declared tool")
+            .attr;
+        commit.description = Some("Check a desktop proposal status. This tool cannot apply, undo, or save; use the Workbench for those actions.".into());
+        if let Some(annotations) = &mut commit.annotations {
+            annotations.read_only_hint = Some(true);
+            annotations.destructive_hint = Some(false);
+            annotations.idempotent_hint = Some(true);
+        }
+        tool_router.map.get_mut("audit_assets").expect("declared tool").attr.description = Some(
+            "Audit one texture or proposal in the Workbench. Supply assetId or proposalId. Whole-pack audit requires exclusive headless mode.".into(),
+        );
+        Ok(Self {
+            backend: Backend::Desktop(Arc::new(Desktop::connect(root).await?)),
+            tool_router,
+        })
+    }
+
+    async fn request<A: Serialize + Send>(
+        &self,
+        method: Method,
+        args: A,
+        headless: fn(&mut State, A) -> ToolResult<Response>,
+    ) -> CallToolResult {
+        let result = match &self.backend {
+            Backend::Headless(state) => {
+                let mut state = state.lock().await;
+                headless(&mut state, args)
+            }
+            Backend::Desktop(desktop) => desktop.request(method, args).await,
+        };
+        reply(result)
     }
 
     #[tool(
@@ -501,7 +560,8 @@ impl TextureMcp {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_assets(&self, Parameters(args): Parameters<AssetList>) -> CallToolResult {
-        reply(self.state.lock().await.list(args))
+        self.request(Method::List, args, |state, args| state.list(args))
+            .await
     }
 
     #[tool(
@@ -509,7 +569,7 @@ impl TextureMcp {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn inspect_asset(&self, Parameters(args): Parameters<Inspection>) -> CallToolResult {
-        reply(self.state.lock().await.inspect(args))
+        self.request(Method::Inspect, args, State::inspect).await
     }
 
     #[tool(
@@ -521,7 +581,13 @@ impl TextureMcp {
         )
     )]
     async fn propose_edit(&self, Parameters(args): Parameters<Propose>) -> CallToolResult {
-        reply(self.state.lock().await.propose(args))
+        if matches!(self.backend, Backend::Desktop(_)) && args.edits.len() > desktop::MAX_EDITS {
+            return reply(Err(ToolError::new(
+                "INVALID_EDITS",
+                "Desktop proposals accept at most 512 source pixels.",
+            )));
+        }
+        self.request(Method::Propose, args, State::propose).await
     }
 
     #[tool(
@@ -529,7 +595,22 @@ impl TextureMcp {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn audit_assets(&self, Parameters(args): Parameters<Audit>) -> CallToolResult {
-        reply(self.state.lock().await.audit(args))
+        if matches!(self.backend, Backend::Desktop(_))
+            && args
+                .asset_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            && args
+                .proposal_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return reply(Err(ToolError::new(
+                "DESKTOP_AUDIT_REQUIRES_ASSET",
+                "Choose an asset or proposal. To audit the whole pack, close this workspace and use exclusive headless mode.",
+            )));
+        }
+        self.request(Method::Audit, args, State::audit).await
     }
 
     #[tool(
@@ -541,7 +622,33 @@ impl TextureMcp {
         )
     )]
     async fn commit_edit(&self, Parameters(args): Parameters<Commit>) -> CallToolResult {
-        reply(self.state.lock().await.commit(args))
+        let result = match &self.backend {
+            Backend::Headless(state) => state.lock().await.commit(args),
+            Backend::Desktop(desktop) => desktop
+                .request(Method::ProposalStatus, json!({"proposalId": args.proposal_id}))
+                .await
+                .map(|(mut result, images)| {
+                    let state = result["state"].as_str();
+                    let requires_gui = matches!(
+                        (args.target, state),
+                        (_, Some("proposal"))
+                            | (Target::Disk | Target::Undo, Some("draft"))
+                            | (Target::Undo, Some("saved"))
+                    );
+                    let message = match state {
+                        Some("stale") => "This proposal is stale. Inspect the current revision and create a new proposal; no action was taken.",
+                        Some("rejected") => "The user rejected this proposal in the Workbench; no action was taken.",
+                        Some("saved") => "The Workbench recorded a save at the reported revision. This status request did not write files; inspect the current texture before assuming it still matches.",
+                        _ => "Checked the Workbench status only. Only the user can apply, undo, or save in the Workbench.",
+                    };
+                    result["requestedTarget"] = json!(args.target);
+                    result["requiresGuiAction"] = json!(requires_gui);
+                    result["mutatedByTool"] = json!(false);
+                    result["message"] = json!(message);
+                    (result, images)
+                }),
+        };
+        reply(result)
     }
 }
 
@@ -549,6 +656,6 @@ impl TextureMcp {
     router = self.tool_router,
     name = "mc-pixel",
     version = "0.1.0",
-    instructions = "Exclusive headless texture workspace. Inspect revision and propose edits; show the user the candidate diff and audit. Apply to the draft only after review. Persist only when the user has approved the exact write. Tools never change Minecraft metadata or launch a game."
+    instructions = "Inspect the revision, propose changes and show the candidate diff and audit. In desktop mode commit_edit only checks status; apply, undo and save in the Workbench. In exclusive headless mode apply after review, and persist only after approval and with disk writes enabled. Tools never write Minecraft animation metadata or launch a game."
 )]
 impl ServerHandler for TextureMcp {}

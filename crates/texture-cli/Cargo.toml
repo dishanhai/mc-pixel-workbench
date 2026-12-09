@@ -15,4 +15,5 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 texture-core = { path = "../texture-core" }
+texture-link = { path = "../texture-link" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
