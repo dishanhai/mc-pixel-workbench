@@ -1,0 +1,101 @@
+name: Package Windows x64
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-x86_64-pc-windows-msvc
+      WINDOWS_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          rustc --version
+
+      - name: Build and smoke test the standalone CLI
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
+          cargo build --locked --release --target $env:WINDOWS_TARGET -p texture-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cli = Join-Path $env:CARGO_TARGET_DIR "$env:WINDOWS_TARGET/release/mc-pixel.exe"
+          node scripts/smoke-mcp.mjs $cli fixtures/sample-pack assets/workbench/textures/block/lumen_lamp.png
+
+      - name: Install pinned desktop dependencies
+        run: npm ci
+        working-directory: apps/desktop
+
+      - name: Run desktop pixel tests
+        run: npm test
+        working-directory: apps/desktop
+
+      - name: Build and bundle the desktop app as an NSIS installer
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/src-tauri/target'
+          npm run tauri build -- --ci --no-sign --target $env:WINDOWS_TARGET --bundles nsis -- --locked
+        working-directory: apps/desktop
+
+      - name: Verify both package outputs
+        id: files
+        run: |
+          $desktop = Join-Path $env:GITHUB_WORKSPACE "apps/desktop/src-tauri/target/$env:WINDOWS_TARGET/release"
+          $cli = Join-Path $env:GITHUB_WORKSPACE "target/$env:WINDOWS_TARGET/release/mc-pixel.exe"
+          $setup = @(Get-ChildItem -LiteralPath (Join-Path $desktop 'bundle/nsis') -Filter '*_x64-setup.exe' -File)
+          if ($setup.Count -ne 1 -or $setup[0].Length -le 0) {
+            throw 'Expected exactly one non-empty Windows x64 NSIS setup.exe.'
+          }
+
+          function Assert-Pe([string] $path, [bool] $requireX64) {
+            $stream = [IO.File]::OpenRead($path)
+            $reader = [IO.BinaryReader]::new($stream)
+            try {
+              if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Missing executable header: $path" }
+              $stream.Position = 0x3C
+              $stream.Position = $reader.ReadUInt32()
+              if ($reader.ReadUInt32() -ne 0x4550) { throw "Missing PE header: $path" }
+              if ($requireX64 -and $reader.ReadUInt16() -ne 0x8664) { throw "Not a Windows x64 executable: $path" }
+            } finally {
+              $reader.Dispose()
+            }
+          }
+
+          Assert-Pe $setup[0].FullName $false
+          Assert-Pe (Join-Path $desktop 'mc-pixel-workbench-desktop.exe') $true
+          Assert-Pe $cli $true
+          "setup=$($setup[0].FullName)" >> $env:GITHUB_OUTPUT
+          "cli=$cli" >> $env:GITHUB_OUTPUT
+
+      - name: Upload the desktop installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mc-pixel-workbench-windows-x64-setup-attempt-${{ github.run_attempt }}
+          path: ${{ steps.files.outputs.setup }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload the standalone CLI and MCP executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mc-pixel-cli-windows-x64-attempt-${{ github.run_attempt }}
+          path: ${{ steps.files.outputs.cli }}
+          if-no-files-found: error
+          retention-days: 30

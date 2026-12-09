@@ -31,6 +31,27 @@ npm run tauri dev
 
 在工作台中选择资源包目录。试用时建议先复制 `fixtures/sample-pack`，然后打开副本。画笔与橡皮只修改草稿，明确保存才改 PNG。
 
+## Windows 安装包与自动打包
+
+打开 [GitHub Actions → Package Windows x64](https://github.com/dishanhai/mc-pixel-workbench/actions/workflows/package-windows.yml)。推送到 `main` 会自动运行，也可以点 **Run workflow** 手动重打包。进入通过的运行，从 **Artifacts** 下载两份独立的压缩包：
+
+- `mc-pixel-workbench-windows-x64-setup-attempt-*`：解压后是桌面工作台的 `*_x64-setup.exe`（NSIS）。
+- `mc-pixel-cli-windows-x64-attempt-*`：解压后是可单独使用的 `mc-pixel.exe`，用于 CLI 与 MCP，不需要安装桌面工作台。
+
+产物仅在私有仓库 Actions 内保存 30 天，不会自动发布 Release，也不会自动安装。桌面安装包未做代码签名，运行依赖 WebView2；该流程只面向 Windows x64。
+
+如果需要从源码手动生成相同产物，在仓库根目录运行：
+
+```powershell
+cargo build --locked --release --target x86_64-pc-windows-msvc -p texture-cli
+Push-Location apps/desktop
+npm ci
+npm run tauri build -- --ci --no-sign --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+Pop-Location
+```
+
+安装包在 `apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`，独立 CLI 在 `target/x86_64-pc-windows-msvc/release/mc-pixel.exe`。
+
 ## 本地 MCP
 
 ```powershell
