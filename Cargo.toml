@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["crates/texture-core", "crates/texture-cli"]
+exclude = ["apps/desktop/src-tauri"]

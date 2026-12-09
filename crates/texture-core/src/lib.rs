@@ -1,0 +1,173 @@
+//! Local authority for Minecraft texture editing. All paths are relative to an explicitly opened workspace.
+
+mod animation;
+mod audit;
+mod png_io;
+mod workspace;
+
+pub use audit::audit_snapshot;
+pub use png_io::{png_region, snapshot_png};
+pub use workspace::Workspace;
+
+use serde::{Deserialize, Serialize};
+use std::{fmt, io};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    InvalidAsset(String),
+    InvalidPng(String),
+    Busy,
+    StaleRevision { expected: u64, actual: u64 },
+    ExternalChange,
+    ReadOnly(String),
+    InvalidEdit(String),
+    Limit(String),
+}
+
+impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "IO_ERROR",
+            Self::InvalidAsset(_) => "INVALID_ASSET",
+            Self::InvalidPng(_) => "INVALID_PNG",
+            Self::Busy => "WORKSPACE_BUSY",
+            Self::StaleRevision { .. } => "STALE_REVISION",
+            Self::ExternalChange => "EXTERNAL_CHANGE",
+            Self::ReadOnly(_) => "READ_ONLY",
+            Self::InvalidEdit(_) => "INVALID_EDIT",
+            Self::Limit(_) => "LIMIT_EXCEEDED",
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::InvalidAsset(s)
+            | Self::InvalidPng(s)
+            | Self::ReadOnly(s)
+            | Self::InvalidEdit(s)
+            | Self::Limit(s) => f.write_str(s),
+            Self::Busy => {
+                f.write_str("This workspace is already open in another workbench session.")
+            }
+            Self::StaleRevision { expected, actual } => {
+                write!(
+                    f,
+                    "Edit based on revision {expected}, but the current revision is {actual}."
+                )
+            }
+            Self::ExternalChange => f.write_str(
+                "The PNG or its .png.mcmeta changed on disk. Reload it before editing or saving.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetSummary {
+    pub asset_id: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub asset_id: String,
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Straight RGBA8 in row-major order, including the RGB of fully transparent pixels.
+    pub rgba: Vec<u8>,
+    pub writable: bool,
+    pub alpha_writable: bool,
+    pub read_only_reason: Option<String>,
+    pub dirty: bool,
+    pub animation: Option<Animation>,
+    pub animation_error: Option<String>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelEdit {
+    pub x: u32,
+    pub y: u32,
+    pub rgba: [u8; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Animation {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub frames: Vec<Frame>,
+    pub interpolate: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Frame {
+    pub index: u32,
+    pub time: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Diff {
+    pub asset_id: String,
+    pub revision: u64,
+    /// Includes RGB changes in completely transparent pixels.
+    pub changed_pixels: u32,
+    pub visible_changed_pixels: u32,
+    pub bounds: Option<Rect>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finding {
+    pub rule_id: String,
+    pub severity: String,
+    pub certainty: String,
+    pub message: String,
+    pub assets: Vec<FindingAsset>,
+    pub evidence: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindingAsset {
+    pub asset_id: String,
+    /// None means the finding refers to an unopened on-disk snapshot.
+    pub revision: Option<u64>,
+    pub source_frame: Option<u32>,
+    /// Coordinates in the original texture sheet, not the preview.
+    pub roi: Option<Rect>,
+}
