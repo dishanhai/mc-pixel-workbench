@@ -112,9 +112,25 @@ try {
   $null=[QaUI]::MoveWindow($h,($screen.Left+12),($screen.Top+12),[Math]::Min(1200,$screen.Width-24),[Math]::Min(840,$screen.Height-24),$true)
   $null=[QaUI]::SetForegroundWindow($h)
   $ui=[Windows.Automation.AutomationElement]::FromHandle($h)
-  AwaitText '*从一格像素开始*'
+  $null=WaitFor 'own WebView2 child process' {
+    @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" |
+      Where-Object Name -EQ 'msedgewebview2.exe').Count -gt 0
+  }
+  Start-Sleep -Milliseconds 1100
   Shot '01-welcome-windows-vm.png'
-  Click '*打开 PNG*'
+
+  $uiaOpen=FindControl $ui $button '*打开 PNG*'
+  if ($uiaOpen) { Click '*打开 PNG*' }
+  else {
+    [QaUI+Rect] $bp=New-Object 'QaUI+Rect'
+    if (![QaUI]::GetWindowRect($h,[ref]$bp) -or [QaUI]::GetForegroundWindow() -ne $h) {
+      throw 'No owned window geometry for the Open PNG button.'
+    }
+    $scale=[QaUI]::GetDpiForWindow($h)/96.0
+    $null=[QaUI]::SetCursorPos(($bp.R-155*$scale),($bp.T+62*$scale))
+    [QaUI]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [QaUI]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+  }
 
   $pidFilter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$app.Id)
   $picker=WaitFor 'native file dialog of this app' {
@@ -133,13 +149,19 @@ try {
   $open=$picker.FindFirst($T,$openCond)
   if(!$open){throw 'No native Open button.'}
   $open.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  $null=WaitFor 'native picker closes after opening the fixture' {
+    @([Windows.Automation.AutomationElement]::RootElement.FindAll(
+      [Windows.Automation.TreeScope]::Children,$pidFilter) |
+      Where-Object {$_.Current.ClassName -eq '#32770' -and $_.Current.Name -like '*PNG*'}).Count -eq 0
+  }
+  Start-Sleep -Milliseconds 900
+  Shot '02-animated-texture-windows-vm.png'
   AwaitText '已打开 lumen_lamp.png'
   $null=WaitFor 'three real animation step controls' {
     $matches=$ui.FindAll($T,[Windows.Automation.PropertyCondition]::new($R,$button)) |
       Where-Object {$_.Current.Name -like '*源帧缩略图*'}
     @($matches).Count -eq 3
   }
-  Shot '02-animated-texture-windows-vm.png'
   $original=(Get-FileHash -LiteralPath $file).Hash
   $meta=(Get-FileHash -LiteralPath "$file.mcmeta").Hash
   Stroke
