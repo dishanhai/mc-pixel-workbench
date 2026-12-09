@@ -1,0 +1,107 @@
+name: Windows installer smoke (isolated QA)
+
+on:
+  push:
+    branches: [qa/windows-installer-smoke]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check immutable upstream provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $run = gh api "repos/$repo/actions/runs/48380491912" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($run.conclusion -ne 'success' -or $run.head_sha -ne '511fb82b08fd92c8525e87cd786cc40eff573ce5') {
+            throw 'The expected packaging commit did not produce a successful run.'
+          }
+          $artifact = gh api "repos/$repo/actions/artifacts/16324736690" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($artifact.workflow_run.id -ne 48380491912 -or $artifact.expired -or
+              $artifact.name -ne 'mc-pixel-workbench-windows-x64-setup-attempt-1') {
+            throw 'The installer artifact does not match the expected run.'
+          }
+
+      - name: Retrieve the exact privately built installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: '16324736690'
+          run-id: '48380491912'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/input
+          digest-mismatch: error
+
+      - name: Verify integrity and install only on this disposable runner
+        shell: pwsh
+        run: |
+          $input = Join-Path $env:RUNNER_TEMP 'input'
+          $setup = @(Get-ChildItem -LiteralPath $input -Recurse -File)
+          if ($setup.Count -ne 1 -or $setup[0].Name -ne 'MC Pixel Workbench_0.1.0_x64-setup.exe') {
+            throw 'Unexpected files in the installer artifact.'
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup[0].FullName).Hash
+          if ($hash -ne '054868559EF99F4AE7411678AC1D3744C5FA2BF78A7CE7AD0764F0E1FC264824') {
+            throw 'Setup EXE SHA-256 does not match the known artifact.'
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'mc-pixel-qa-install'
+          if (Test-Path -LiteralPath $dest) { throw 'Installer destination is not fresh.' }
+          $installer = Start-Process -FilePath $setup[0].FullName -ArgumentList ("/S /D=$dest") -WindowStyle Hidden -PassThru
+          if (!$installer.WaitForExit(180000)) {
+            Stop-Process -InputObject $installer -Force
+            throw 'Silent NSIS install timed out.'
+          }
+          if ($installer.ExitCode -ne 0) { throw "NSIS exit code: $($installer.ExitCode)" }
+          $exe = Join-Path $dest 'mc-pixel-workbench-desktop.exe'
+          $uninstaller = Join-Path $dest 'uninstall.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or !(Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+            throw 'Installed application or uninstall entry is missing.'
+          }
+          $stream = [IO.File]::OpenRead($exe)
+          $reader = [IO.BinaryReader]::new($stream)
+          try {
+            if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'Installed EXE lacks an MZ header.' }
+            $stream.Position = 0x3C
+            $stream.Position = $reader.ReadUInt32()
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+              throw 'Installed main EXE is not Windows x64 PE.'
+            }
+          } finally {
+            $reader.Dispose()
+          }
+          "INSTALLED_APP=$exe" >> $env:GITHUB_ENV
+          Write-Output 'Verified the fixed setup SHA-256, NSIS exit 0, installed x64 executable and uninstaller.'
+
+      - name: Start the installed application and verify its native window
+        shell: pwsh
+        run: |
+          $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $env:RUNNER_TEMP 'mc-pixel-qa-webview'
+          $app = Start-Process -FilePath $env:INSTALLED_APP -PassThru
+          try {
+            $started = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              $app.Refresh()
+              if ($app.HasExited) { throw "Installed process exited before startup: $($app.ExitCode)" }
+              $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)"
+              if ($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -like '*MC Pixel Workbench*' -and
+                  @($children | Where-Object Name -EQ 'msedgewebview2.exe').Count -gt 0) {
+                $started = $true
+                break
+              }
+              Start-Sleep -Seconds 1
+            }
+            if (!$started) { throw 'No native workbench window with a WebView2 child was observed within 40 seconds.' }
+            Write-Output "Observed installed application's native window: $($app.MainWindowTitle), with its own WebView2 child."
+          } finally {
+            if (!$app.HasExited) {
+              $null = $app.CloseMainWindow()
+              if (!$app.WaitForExit(5000)) { Stop-Process -InputObject $app -Force }
+            }
+          }
