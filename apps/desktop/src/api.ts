@@ -29,6 +29,7 @@ export type Snapshot = {
   revision: number;
   width: number;
   height: number;
+  sourceBitDepth?: number;
   rgba: number[];
   writable: boolean;
   alphaWritable: boolean;
@@ -46,6 +47,13 @@ export type Project = {
   sessionId: number;
   projectPalette: boolean;
 };
+type Transfer = {
+  name: string;
+  paired: boolean;
+  opened: { project: Project; snapshot: Snapshot } | null;
+  open_error: string | null;
+};
+
 export type PaletteScope = { kind: "frame"; frameIndex: number } | { kind: "source_sheet" };
 export type PaletteColor = { rgba: string; count: number };
 export type PaletteSummary = {
@@ -111,9 +119,11 @@ export const api = {
   undo: (doc: Snapshot) => invoke<Snapshot>("undo_texture", args(doc)),
   redo: (doc: Snapshot) => invoke<Snapshot>("redo_texture", args(doc)),
   reload: (doc: Snapshot) => invoke<Snapshot>("reload_texture", args(doc)),
-  saveNew: ({ width, height, rgba }: Snapshot) => invoke<{
-    name: string; opened: { project: Project; snapshot: Snapshot } | null; open_error: string | null;
-  } | null>("save_new_image", { width, height, rgba }),
+  importPng: () => invoke<Transfer | null>("import_png"),
+  exportPng: (sessionId: number, doc: Snapshot, frame: number | null) =>
+    invoke<Transfer | null>("export_png", { sessionId, ...args(doc), frame }),
+  saveNew: ({ width, height, rgba }: Snapshot) =>
+    invoke<Transfer | null>("save_new_image", { width, height, rgba }),
   save: (doc: Snapshot) => invoke<Snapshot>("save_texture", args(doc)),
   editTimeline: (doc: Snapshot, action: TimelineAction) =>
     invoke<Snapshot>("edit_timeline", { ...args(doc), action }),

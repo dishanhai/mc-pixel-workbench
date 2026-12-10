@@ -15,7 +15,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use texture_core::{
-    publish_new_png, summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
+    import_texture_files, publish_new_png, summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
     PaletteScope, PaletteSnapshot, PaletteStore, PaletteSummary, PixelEdit, Snapshot,
     TimelineAction, Workspace,
 };
@@ -274,24 +274,15 @@ fn open_picked_texture(app: &AppHandle, state: &Store, path: PathBuf) -> Cmd<Ope
     Ok(result)
 }
 
-#[derive(Serialize)]
-struct NewImageSaved {
-    name: String,
-    opened: Option<OpenTexture>,
-    open_error: Option<String>,
-}
-
 #[tauri::command]
 async fn save_new_image(app: AppHandle, state: State<'_, Store>,
-    width: u32, height: u32, rgba: Vec<u8>) -> Cmd<Option<NewImageSaved>> {
+    width: u32, height: u32, rgba: Vec<u8>) -> Cmd<Option<Transfer>> {
     let root = state_lock(&state)?.session.as_ref().map(|s| s.root.clone());
     let mut picker = app.dialog().file().set_title("保存新 PNG").set_file_name("texture.png")
         .add_filter("PNG", &["png"]);
     if let Some(root) = &root { picker = picker.set_directory(root); }
     let Some(path) = picker.blocking_save_file() else { return Ok(None); };
-    let path = dialog_path(path)?;
-    let parent = canonical(path.parent().ok_or_else(|| Failure::new("INVALID_ASSET", "请选择保存目录。"))?.to_path_buf())?;
-    let path = parent.join(path.file_name().ok_or_else(|| Failure::new("INVALID_ASSET", "请选择 PNG 文件名。"))?);
+    let path = output_path(dialog_path(path)?)?;
     publish_new_png(&path, width, height, &rgba)?;
     let name = path.file_name().expect("published name").to_string_lossy().into_owned();
     let (opened, open_error) = if root.as_ref().is_none_or(|root| path.starts_with(root)) {
@@ -300,7 +291,66 @@ async fn save_new_image(app: AppHandle, state: State<'_, Store>,
             Err(error) => (None, Some(error.message)),
         }
     } else { (None, None) };
-    Ok(Some(NewImageSaved { name, opened, open_error }))
+    Ok(Some(Transfer { name, paired: false, opened, open_error }))
+}
+
+fn output_path(path: PathBuf) -> Cmd<PathBuf> {
+    let parent = canonical(path.parent().ok_or_else(|| Failure::new("INVALID_ASSET", "请选择保存目录。"))?.to_path_buf())?;
+    Ok(parent.join(path.file_name().ok_or_else(|| Failure::new("INVALID_ASSET", "请选择 PNG 文件名。"))?))
+}
+
+#[derive(Serialize)]
+struct Transfer {
+    name: String,
+    paired: bool,
+    opened: Option<OpenTexture>,
+    open_error: Option<String>,
+}
+
+#[tauri::command]
+async fn import_png(app: AppHandle, state: State<'_, Store>) -> Cmd<Option<Transfer>> {
+    let root = with_session(&state, |s| Ok(s.root.clone()))?;
+    let Some(source) = app.dialog().file().set_title("选择要导入的 PNG")
+        .add_filter("PNG", &["png"]).blocking_pick_file() else { return Ok(None); };
+    let source = dialog_path(source)?;
+    let filename = source.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| Failure::new("INVALID_ASSET", "请选择有效的 PNG 文件名。"))?;
+    let Some(path) = app.dialog().file().set_title("保存到当前工作区 · 不覆盖")
+        .set_directory(&root).set_file_name(filename).add_filter("PNG", &["png"])
+        .blocking_save_file() else { return Ok(None); };
+    let path = output_path(dialog_path(path)?)?;
+    if !path.starts_with(&root) {
+        return Err(Failure::new("INVALID_ASSET", "请将导入文件保存到当前工作区内。"));
+    }
+    let paired = with_session(&state, |session| {
+        if root != session.root {
+            return Err(Failure::new("INVALID_ASSET", "工作区已切换；未导入图片。"));
+        }
+        Ok(import_texture_files(&source, &path)?)
+    })?;
+    let name = path.file_name().expect("published name").to_string_lossy().into_owned();
+    let (opened, open_error) = match open_picked_texture(&app, &state, path) {
+        Ok(opened) => (Some(opened), None),
+        Err(error) => (None, Some(error.message)),
+    };
+    Ok(Some(Transfer { name, paired, opened, open_error }))
+}
+
+#[tauri::command]
+async fn export_png(app: AppHandle, state: State<'_, Store>,
+    session_id: u64, asset_id: String, expected_revision: u64, frame: Option<u32>) -> Cmd<Option<Transfer>> {
+    let suggested = Path::new(&asset_id).file_stem().and_then(|p| p.to_str()).unwrap_or("texture");
+    let filename = if let Some(frame) = frame { format!("{suggested}_f{frame}.png") } else { format!("{suggested}_export.png") };
+    let Some(path) = app.dialog().file().set_title("导出 PNG 副本 · 不覆盖")
+        .set_file_name(filename).add_filter("PNG", &["png"]).blocking_save_file()
+    else { return Ok(None); };
+    let path = output_path(dialog_path(path)?)?;
+    let paired = with_session(&state, |session| {
+        if session.id != session_id { return Err(Failure::new("INVALID_ASSET", "工作区已切换；未导出图片。")); }
+        Ok(session.workspace.export_texture(&asset_id, expected_revision, &path, frame)?)
+    })?;
+    let name = path.file_name().expect("published name").to_string_lossy().into_owned();
+    Ok(Some(Transfer { name, paired, opened: None, open_error: None }))
 }
 
 #[tauri::command]
@@ -772,6 +822,8 @@ fn main() {
             reload_texture,
             save_texture,
             save_new_image,
+            import_png,
+            export_png,
             diff_texture,
             edit_timeline,
             save_timeline,

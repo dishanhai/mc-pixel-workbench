@@ -48,6 +48,8 @@ export function App() {
   const [imageDraft, setImageDraft] = useState<ImageDraft | null>(null);
   const [newSize, setNewSize] = useState<{ w: string; h: string; filled: boolean } | null>(null);
   const newDialog = useRef<HTMLDialogElement>(null);
+  const transferDialog = useRef<HTMLDialogElement>(null);
+  const [transferOpen, setTransferOpen] = useState(false);
   const [doc, setDoc] = useState<Snapshot | null>(null);
   const [baseline, setBaseline] = useState<Snapshot | null>(null);
   const [diff, setDiff] = useState<Diff | null>(null);
@@ -310,6 +312,29 @@ export function App() {
   };
   const reload = () => { if (doc?.dirty || doc?.timeline?.dirty || copy) setConfirm("reload"); else reloadNow(); };
 
+  function importPng() {
+    if (!project || imageDraft || copy || activePreview) return;
+    setTransferOpen(false);
+    void run("导入材质", async () => {
+      const result = await api.importPng();
+      if (!result) return;
+      if (result.opened) {
+        acceptProject(result.opened.project);
+        newTexture(result.opened.snapshot);
+      }
+      setStatus("已导入 " + result.name + (result.paired ? " + .mcmeta" : ""));
+      if (result.open_error) setFailure({ code: "OPEN_IMPORTED", message: "文件已导入，但未能打开：" + result.open_error });
+    });
+  }
+  function exportPng(frame: number | null) {
+    if (!project || !doc || imageDraft || copy || activePreview || doc.animationError) return;
+    setTransferOpen(false);
+    void run("导出副本", async () => {
+      const result = await api.exportPng(project.sessionId, doc, frame);
+      if (result) setStatus("已导出 " + result.name + (result.paired ? " + .mcmeta" : "") + " · 原文件未改");
+    });
+  }
+
   function editTimeline(action: TimelineAction, pick?: number) {
     if (!doc?.timeline || activePreview || copy) return;
     void run("编辑时序", async () => {
@@ -442,6 +467,11 @@ export function App() {
   }, [newSize !== null]);
 
   useEffect(() => {
+    if (transferOpen && !transferDialog.current?.open) transferDialog.current?.showModal();
+    if (!transferOpen && transferDialog.current?.open) transferDialog.current.close();
+  }, [transferOpen]);
+
+  useEffect(() => {
     if (confirm && dialog.current && !dialog.current.open) dialog.current.showModal();
     if (!confirm && dialog.current?.open) dialog.current.close();
   }, [confirm]);
@@ -475,7 +505,7 @@ export function App() {
     const key = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLElement && event.target.closest(".palette-pane,.animation-editor,.copy-edit")) return;
       const editable = event.target instanceof HTMLElement && event.target.closest("input,textarea,[contenteditable]");
-      if (event.isComposing || event.keyCode === 229 || confirm || newSize) return;
+      if (event.isComposing || event.keyCode === 229 || confirm || newSize || transferOpen) return;
       const value = event.key.toLowerCase();
       const command = event.ctrlKey || event.metaKey;
       if (command && value === "s") { event.preventDefault(); save(); }
@@ -534,6 +564,8 @@ export function App() {
         <button className="btn" disabled={Boolean(busy)} onClick={pickWorkspace}><Icon name="folder"/> 工作区</button>
         <button className="btn" title="Ctrl+N" disabled={Boolean(busy || imageDraft || copy)} onClick={beginImage}><Icon name="plus"/> 新建 PNG</button>
         <button className="btn" title="Ctrl+O" disabled={Boolean(busy)} onClick={pickPng}><Icon name="file"/> 打开 PNG</button>
+        <button className="btn" disabled={Boolean(busy || copy || imageDraft || activePreview)}
+          onClick={() => { if (!working.current && !live.current.stroke) setTransferOpen(true); }}>导入 / 导出</button>
         <button className="btn primary" title="Ctrl+S" disabled={!canSave} onClick={save}><Icon name="save"/> 保存</button>
       </div>
     </header>
@@ -706,6 +738,26 @@ export function App() {
       <span className="mono">{point ? "X " + point.x + "  Y " + point.y : recordStatus(visibleDoc)}</span>
       <span className="status-local"><Icon name="lock" size={13}/> 本地工作区</span>
     </footer>
+
+    <dialog ref={transferDialog} aria-labelledby="transfer-title" onCancel={() => setTransferOpen(false)}>
+      <h2 id="transfer-title">导入 / 导出材质</h2>
+      <section className="transfer-option"><div><strong>导入到工作区</strong>
+        <p>{project ? "复制 PNG 及同名 .png.mcmeta，不移动原件。" : "先打开要接收材质的工作区。"} </p></div>
+        <button className="btn" onClick={project ? importPng : () => { setTransferOpen(false); pickWorkspace(); }}>
+          {project ? "导入 PNG" : "打开工作区"}</button>
+      </section>
+      <section className="transfer-option"><div><strong>导出 Minecraft 材质</strong>
+        <p>{doc?.animationError ? "请先修复无效的动画配置。" : "包含当前像素和时序草稿，但不会保存或覆盖原件。"}</p></div>
+        <button className="btn primary" disabled={!doc || Boolean(doc.animationError)} onClick={() => exportPng(null)}>导出材质</button>
+      </section>
+      {animation && <section className="transfer-option"><div><strong>导出当前编辑源帧 F{source}</strong>
+        <p>{doc?.sourceBitDepth !== 8 ? "源图不是 8 位通道，无法保真导出 RGBA8。"
+          : "静态 RGBA8 PNG，不附带时序，不取播放指针。"}</p></div>
+        <button className="btn" disabled={source < 0 || doc?.sourceBitDepth !== 8}
+          onClick={() => exportPng(source)}>导出源帧</button>
+      </section>}
+      <div className="dialog-actions"><button className="btn" onClick={() => setTransferOpen(false)}>关闭</button></div>
+    </dialog>
 
     <dialog ref={newDialog} onCancel={() => setNewSize(null)} aria-labelledby="new-image-title">
       {newSize && <form onSubmit={e => {

@@ -21,7 +21,7 @@ try{
  const send=(method,params={})=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,[resolve,reject]);ws.send(JSON.stringify({id,method,params}));});
  async function read(expression){const r=await send("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;}
  const click=label=>read('(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(label)+'||b.getAttribute("aria-label")==='+JSON.stringify(label)+'); if(!b||b.disabled)return false;b.click();return true;})()');
- async function ownPicker(file){
+ async function ownPicker(file, inputId=1001){
  const ps = [
  '$ErrorActionPreference="Stop"; Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;',
  '$pidOwn='+app.pid+';$fixture='+JSON.stringify(file).replaceAll("\\\\","\\")+';',
@@ -34,10 +34,10 @@ try{
  ' [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,StringBuilder name,int max);',
  ' [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hwnd,uint msg,IntPtr w,string text);',
  ' [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);',
- ' public static bool Open(IntPtr h, string path) {',
+ ' public static bool Open(IntPtr h, string path, int inputId) {',
  ' IntPtr name=IntPtr.Zero, open=IntPtr.Zero;',
  ' EnumChildWindows(h,(w,d)=>{ var cls=new StringBuilder(128);GetClassName(w,cls,128);int id=GetDlgCtrlID(w); ',
- ' if(cls.ToString()=="Edit" && (id==1148 || id==1001))name=w; if(cls.ToString()=="Button" && id==1)open=w;return true;',
+ ' if(cls.ToString()=="Edit" && id==inputId)name=w; if(cls.ToString()=="Button" && id==1)open=w;return true;',
  ' },IntPtr.Zero);',
  ' if(name==IntPtr.Zero || open==IntPtr.Zero)return false;',
  ' SendMessage(name,12,IntPtr.Zero,path);return PostMessage(open,245,IntPtr.Zero,IntPtr.Zero);',
@@ -46,7 +46,7 @@ try{
  '$R=[System.Windows.Automation.AutomationElement];$S=[System.Windows.Automation.TreeScope];$P=[System.Windows.Automation.PropertyCondition];',
  '$until=(Get-Date).AddSeconds(12); do {',
  ' foreach($w in $R::RootElement.FindAll($S::Children,$P::new($R::ProcessIdProperty,$pidOwn))){',
- '  if($w.Current.ClassName -eq "#32770" -and [OwnPicker]::Open([IntPtr]$w.Current.NativeWindowHandle,$fixture)){exit 0}',
+ '  if($w.Current.ClassName -eq "#32770" -and [OwnPicker]::Open([IntPtr]$w.Current.NativeWindowHandle,$fixture,' + inputId + ')){exit 0}',
  ' } Start-Sleep -Milliseconds 150;',
  '} while((Get-Date) -lt $until); exit 6;'
  ].join("\n");
@@ -67,6 +67,7 @@ try{
  await numeric("源选区 X",1);
  await numeric("目标 X",2);
  await wait(()=>read('document.querySelector(".precision-bar").textContent.includes("尚未应用")'));
+ await new Promise(r=>setTimeout(r,160)); // Let button transitions settle before capture.
  await writeFile(join(dir,"precision-preview.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
  assert.ok(await click("应用变换"));
  await wait(()=>read('!document.querySelector(".precision-row select")'));
@@ -82,5 +83,57 @@ try{
  assert.deepEqual(reread.rgba.slice(0,16),[0,0,0,0,0,0,0,0,242,201,130,128,0,0,0,0]);
  assert.equal(reread.animation,null);
  await assert.rejects(readFile(file+".mcmeta"),{code:"ENOENT"});
+ if (process.argv.includes("--transfer")) {
+  const external=await mkdtemp(join(tmpdir(),"pixel-v32-external-"));
+  const original=join(external,"animated.png"), imported=join(dir,"imported.png");
+  const output=join(external,"exported.png"), frame=join(external,"frame.png");
+  const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAAGCAYAAADpJ08yAAAAQUlEQVR4AQE2AMn/ABAgMIAQIDCAABAgMIAAAAAAAABQ//8AUP//AABQ//8AUP//AAD/QP8A/0D/AAD/QP8A/0D/t9EU0Wd4R5cAAAAASUVORK5CYII=","base64");
+  const metadata=JSON.stringify({fixture_note:{keep:true},animation:{frametime:2,frames:[0,1,{index:0,time:5,tag:"keep"}]}});
+  await writeFile(original,png); await writeFile(original+".mcmeta",metadata);
+
+  assert.ok(await click("导入 / 导出"));
+  await wait(()=>read('document.querySelector("#transfer-title")?.parentElement.open'));
+  assert.ok(await click("导入 PNG"));
+  await ownPicker(original,1148);
+  await ownPicker(imported,1001);
+  await wait(()=>read('document.querySelector("footer").textContent.includes("已导入 imported.png")'));
+  assert.deepEqual(await readFile(imported),png);
+  assert.equal(await readFile(imported+".mcmeta","utf8"),metadata);
+  assert.ok(await click("播放步 3，源帧 F0，5 tick"));
+  await read('(()=>{const t=document.querySelector("[aria-label=当前播放步时长]");t.focus();t.select();})()');
+  await send("Input.insertText",{text:"11"});
+  assert.ok(await click("设定 tick"));
+  await wait(()=>read('Boolean(document.querySelector(".timeline-draft"))'));
+
+  assert.ok(await click("导入 / 导出"));
+  await wait(()=>read('document.querySelector("#transfer-title")?.parentElement.open'));
+  await send("Emulation.setDeviceMetricsOverride",{width:704,height:544,deviceScaleFactor:1,mobile:false});
+  await wait(()=>read('innerWidth===704'));
+  assert.ok(await read('document.querySelector(".project-bar").scrollWidth<=704 && document.querySelector("dialog[open]").getBoundingClientRect().right<=704'));
+  await writeFile(join(dir,"transfer-narrow.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+  await send("Emulation.clearDeviceMetricsOverride");
+  await writeFile(join(dir,"transfer-menu.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+  assert.ok(await click("导出材质"));
+  await ownPicker(output,1001);
+  await wait(()=>read('document.querySelector("footer").textContent.includes("已导出 exported.png")'));
+  assert.deepEqual(await readFile(output),png);
+  const exported=JSON.parse(await readFile(output+".mcmeta","utf8"));
+  assert.deepEqual(exported.animation.frames,[0,1,{index:0,time:11,tag:"keep"}]);
+  assert.deepEqual(exported.fixture_note,{keep:true});
+  assert.equal(await readFile(imported+".mcmeta","utf8"),metadata);
+  assert.equal(await readFile(original+".mcmeta","utf8"),metadata);
+  assert.ok(await read('Boolean(document.querySelector(".timeline-draft"))'));
+
+  assert.ok(await click("导入 / 导出"));
+  await wait(()=>read('document.querySelector("#transfer-title")?.parentElement.open'));
+  assert.ok(await click("导出源帧"));
+  await ownPicker(frame,1001);
+  await wait(()=>read('document.querySelector("footer").textContent.includes("已导出 frame.png")'));
+  const frameBytes=await readFile(frame);
+  assert.equal(frameBytes.readUInt32BE(16),2); assert.equal(frameBytes.readUInt32BE(20),2);
+  await assert.rejects(readFile(frame+".mcmeta"),{code:"ENOENT"});
+  console.log(JSON.stringify({status:"PASS",phase:"3.2 native transfer",dir,external,checks:[
+    "two native import pickers","paired byte-exact import","export unsaved timing","preserve unknown fields","source files and draft untouched","single source frame no sidecar"]}));
+ }
  console.log(JSON.stringify({status:"PASS",dir,checks:["native save picker","new 16x16 draft","alpha 128 pencil","selection preview/apply","undo/redo","PNG reopened exact","no sidecar"]}));
 }finally{ws?.close();app.kill();}

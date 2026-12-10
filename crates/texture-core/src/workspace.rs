@@ -580,6 +580,46 @@ impl Workspace {
         })
     }
 
+    /// Export a separate copy, including current unsaved pixels and timing.
+    pub fn export_texture(&mut self, asset_id: &str, expected_revision: u64, target: &Path, frame: Option<u32>) -> Result<bool> {
+        let id = self.ensure_open(asset_id)?;
+        let doc = &self.documents[&id];
+        doc.check_revision(expected_revision)?;
+        doc.check_disk(&self.root)?;
+        if let Some(frame) = frame {
+            let animation = doc.current.animation.as_ref().ok_or_else(no_timeline)?;
+            let (width, height) = (animation.frame_width, animation.frame_height);
+            let columns = doc.current.width / width;
+            let rows = doc.current.height / height;
+            if frame >= columns * rows {
+                return Err(Error::InvalidEdit("源帧超出图集范围。".into()));
+            }
+            if doc.current.source_bit_depth != 8 {
+                return Err(Error::ReadOnly("当前格式不能保真导出 RGBA8 源帧。".into()));
+            }
+            let crop = Rect { x: (frame % columns) * width, y: (frame / columns) * height, width, height };
+            publish_texture_files(target, &png_io::png_region(&doc.current, crop)?, None)?;
+            return Ok(false);
+        }
+        if let Some(error) = &doc.current.animation_error {
+            return Err(Error::InvalidEdit(format!("先修复动画配置再导出：{error}")));
+        }
+        let encoded;
+        let png = if doc.current.dirty {
+            let format = doc.format.as_ref().ok_or_else(|| Error::ReadOnly("PNG 格式不可写。".into()))?;
+            encoded = png_io::encode_saved(&doc.current, format)?;
+            &encoded
+        } else { &doc.initial_png };
+        let timing;
+        let metadata = if let Some(timeline) = doc.timeline.as_ref().filter(|t| t.dirty()) {
+            timing = timeline.save_bytes(doc.current.width, doc.current.height)?.0;
+            Some(timing.as_slice())
+        } else { doc.initial_metadata.as_deref() };
+        doc.check_disk(&self.root)?;
+        publish_texture_files(target, png, metadata)?;
+        Ok(metadata.is_some())
+    }
+
     pub fn audit(&mut self, asset_id: Option<&str>) -> Result<Vec<Finding>> {
         let requested = asset_id.map(|id| self.ensure_open(id)).transpose()?;
         audit::workspace(self, requested.as_deref())
@@ -615,6 +655,22 @@ pub fn publish_new_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Res
     let png = png_io::encode_rgba(width, height, rgba)?;
     publish_texture_files(path, &png, None)?;
     Ok(png.len() as u64)
+}
+
+/// Import a validated PNG and its companion without re-encoding either file.
+pub fn import_texture_files(source: &Path, target: &Path) -> Result<bool> {
+    let name = source.file_name().and_then(|s| s.to_str())
+        .ok_or_else(|| Error::InvalidAsset("请选择 PNG 文件。".into()))?;
+    let relative = asset_relative(name)?;
+    let parent = source.parent().ok_or_else(|| Error::InvalidAsset("请选择源文件目录。".into()))?.canonicalize()?;
+    let source = existing_file(&parent, &relative)?;
+    let png = read_limited(&source, png_io::MAX_PNG_BYTES)?;
+    let metadata = read_metadata(&parent, &relative)?;
+    let decoded = png_io::decode(&png)?;
+    animation::parse(metadata.as_deref(), decoded.width, decoded.height)
+        .map_err(|error| Error::InvalidEdit(format!("动画配置无效：{error}")))?;
+    publish_texture_files(target, &png, metadata.as_deref())?;
+    Ok(metadata.is_some())
 }
 
 fn vacant(path: &Path) -> Result<()> {
@@ -660,6 +716,63 @@ fn publish_texture_files(path: &Path, png: &[u8], metadata: Option<&[u8]>) -> Re
 #[cfg(test)]
 mod publish_tests {
     use super::*;
+
+    #[test]
+    fn transfer_preserves_originals_and_exports_drafts_or_selected_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let source = root.join("source.png");
+        let pixels = [112,96,80,0,16,32,48,128,90,20,10,255];
+        let png = png_io::encode_rgba(1, 3, &pixels).unwrap();
+        let meta = br#"{"custom":{"key":7},"animation":{"frametime":2,"frames":[0,{"index":1,"time":3,"tag":true}]}}"#;
+        publish_texture_files(&source, &png, Some(meta)).unwrap();
+        let imported = root.join("imported.png");
+        assert!(import_texture_files(&source, &imported).unwrap());
+        assert!(import_texture_files(&source, &imported).is_err());
+        let mut ws = Workspace::new(&root).unwrap();
+        let doc = ws.open("imported.png").unwrap();
+        assert!(ws.export_texture("imported.png", doc.revision, &root.join("clean.png"), None).unwrap());
+        assert_eq!(fs::read(root.join("clean.png")).unwrap(), png);
+        assert_eq!(fs::read(root.join("clean.png.mcmeta")).unwrap(), meta);
+        let doc = ws.edit("imported.png", doc.revision, &[PixelEdit { x: 0, y: 1, rgba: [2,4,8,96] }]).unwrap();
+        let doc = ws.edit_timeline("imported.png", doc.revision, TimelineAction::Time { step: 1, ticks: Some(11) }).unwrap();
+        assert!(ws.export_texture("imported.png", doc.revision, &root.join("draft.png"), None).unwrap());
+        let anim: serde_json::Value = serde_json::from_slice(&fs::read(root.join("draft.png.mcmeta")).unwrap()).unwrap();
+        assert_eq!(anim["animation"]["frames"][1], serde_json::json!({"index":1,"time":11,"tag":true}));
+        assert_eq!(anim["custom"]["key"], 7);
+        let changed = png_io::decode(&fs::read(root.join("draft.png")).unwrap()).unwrap().rgba;
+        assert_eq!(changed, [112,96,80,0,2,4,8,96,90,20,10,255]);
+        let frame = root.join("frame.png");
+        assert!(!ws.export_texture("imported.png", doc.revision, &frame, Some(2)).unwrap());
+        assert_eq!(png_io::decode(&fs::read(frame).unwrap()).unwrap().rgba, [90,20,10,255]);
+        assert!(!root.join("frame.png.mcmeta").exists());
+        assert_eq!(fs::read(&imported).unwrap(), png);
+        assert_eq!(fs::read(root.join("imported.png.mcmeta")).unwrap(), meta);
+        let cached = ws.cached_snapshot("imported.png").unwrap();
+        assert!(cached.dirty && cached.timeline.as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn transfer_rejects_invalid_input_and_preserves_conflicting_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("source.png");
+        let target = root.join("target.png");
+        fs::write(&source, b"broken PNG").unwrap();
+        assert!(import_texture_files(&source, &target).is_err());
+        fs::remove_file(&source).unwrap();
+        publish_new_png(&source, 2, 1, &[0; 8]).unwrap();
+        let sidecar = root.join("source.png.mcmeta");
+        fs::write(&sidecar, br#"{"animation":{"frames":[99]}}"#).unwrap();
+        assert!(import_texture_files(&source, &target).is_err());
+        assert!(!target.exists());
+        fs::remove_file(sidecar).unwrap();
+        let existing = root.join("target.png.mcmeta");
+        fs::write(&existing, b"keep").unwrap();
+        assert!(import_texture_files(&source, &target).is_err());
+        assert_eq!(fs::read(existing).unwrap(), b"keep");
+        assert!(!target.exists());
+    }
 
     #[test]
     fn new_png_protects_orphan_sidecar_and_preserves_exact_bytes() {

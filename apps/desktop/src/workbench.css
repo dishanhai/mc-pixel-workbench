@@ -21,6 +21,11 @@ kbd,.mono,.kicker { font-family: var(--mono); font-variant-numeric: tabular-nums
 .brand > svg { color: var(--sage); }
 .brand h1 { font-size: 17px; font-weight: 700; letter-spacing: .06em; line-height: 1.4; }
 .brand span { font-family: var(--mono); display: block; font-size: 9px; letter-spacing: .13em; color: var(--muted); }
+.project-actions { justify-content: flex-end; flex-wrap: wrap; }
+@media (max-width: 790px) {
+  .desk:has(.project-actions) { grid-template-rows: minmax(62px, auto) minmax(0, 1fr) 35px; }
+  .project-bar:has(.project-actions) { padding-block: 6px; }
+}
 .project-actions,.editor-actions,.view-actions { display: flex; align-items: center; gap: 6px; }
 .btn,.icon-btn,.tool-btn,.asset,.frame { cursor: pointer; border: 1px solid transparent; border-radius: 5px; padding: 0; line-height: 1; background: transparent; transition: color 120ms, background 120ms,border-color 120ms; }
 .btn,.icon-btn,.tool-btn { display: inline-flex; justify-content: center; align-items: center; white-space: nowrap; }
@@ -126,6 +131,8 @@ kbd,.mono,.kicker { font-family: var(--mono); font-variant-numeric: tabular-nums
 .precision-row input[type=number], .draft-alpha input { width: 5ch; box-sizing: content-box; }
 .precision-bar small { color: #d0dcd0; }
 .pixel-canvas.is-select { cursor: crosshair; }
+.transfer-option { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--hair); }
+.transfer-option p { margin: 4px 0 0; }
 dialog .precision-row + .precision-row { margin-top: 12px; }
 .inspect-pane { padding: 10px 12px 11px; border-top: 1px solid var(--hair); }
 .pane-label { display: flex; justify-content: space-between; align-items: center; gap: 5px; min-height: 25px; margin-bottom: 6px; }

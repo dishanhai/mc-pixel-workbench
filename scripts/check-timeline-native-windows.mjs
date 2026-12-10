@@ -68,6 +68,8 @@ try{
  await wait(async()=>JSON.parse(await readFile(file+".mcmeta","utf8")).animation.frames[2].time===11);
  assert.deepEqual(await readFile(file),png);
  assert.deepEqual(JSON.parse(await readFile(file+".mcmeta","utf8")).animation.frames[2],{index:0,time:11,tag:"keep"});
+ // Disk publication can finish before the native response re-enables the toolbar.
+ await wait(()=>read('[...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="加空帧并另存" && !b.disabled)'));
  assert.ok(await click("加空帧并另存"));
  await wait(()=>read('Boolean(document.querySelector(".copy-edit"))'));
  assert.ok(await click("另存 PNG 和时序"));
