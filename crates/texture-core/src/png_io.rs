@@ -94,8 +94,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded> {
     let len = rgba_len(width, height)?;
     let color = info.color_type;
     let source_bit_depth = info.bit_depth as u8;
-    let exact_rgb8 = info.bit_depth == BitDepth::Eight
-        && matches!(color, ColorType::Rgb | ColorType::Rgba);
+    let exact_rgb8 =
+        info.bit_depth == BitDepth::Eight && matches!(color, ColorType::Rgb | ColorType::Rgba);
     let format = metadata
         .filter(|_| exact_rgb8 && !info.interlaced)
         .map(|metadata| Format { color, metadata });

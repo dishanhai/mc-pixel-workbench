@@ -14,8 +14,8 @@ use crate::timeline::{Timeline, TimelineAction};
 
 mod connected;
 mod health;
-pub use health::{HealthAction, HealthDraft, HealthReceipt, HealthRequest, HealthRun};
 pub use connected::{ConnectedPattern, ConnectedPreview};
+pub use health::{HealthAction, HealthDraft, HealthReceipt, HealthRequest, HealthRun};
 
 const LOCK_NAME: &str = ".mc-pixel-workspace.lock";
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
@@ -592,7 +592,13 @@ impl Workspace {
     }
 
     /// Export a separate copy, including current unsaved pixels and timing.
-    pub fn export_texture(&mut self, asset_id: &str, expected_revision: u64, target: &Path, frame: Option<u32>) -> Result<bool> {
+    pub fn export_texture(
+        &mut self,
+        asset_id: &str,
+        expected_revision: u64,
+        target: &Path,
+        frame: Option<u32>,
+    ) -> Result<bool> {
         let id = self.ensure_open(asset_id)?;
         let doc = &self.documents[&id];
         doc.check_revision(expected_revision)?;
@@ -642,10 +648,15 @@ pub fn publish_new_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Res
 
 /// Import a validated PNG and its companion without re-encoding either file.
 pub fn import_texture_files(source: &Path, target: &Path) -> Result<bool> {
-    let name = source.file_name().and_then(|s| s.to_str())
+    let name = source
+        .file_name()
+        .and_then(|s| s.to_str())
         .ok_or_else(|| Error::InvalidAsset("请选择 PNG 文件。".into()))?;
     let relative = asset_relative(name)?;
-    let parent = source.parent().ok_or_else(|| Error::InvalidAsset("请选择源文件目录。".into()))?.canonicalize()?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| Error::InvalidAsset("请选择源文件目录。".into()))?
+        .canonicalize()?;
     let source = existing_file(&parent, &relative)?;
     let png = read_limited(&source, png_io::MAX_PNG_BYTES)?;
     let metadata = read_metadata(&parent, &relative)?;
@@ -658,36 +669,57 @@ pub fn import_texture_files(source: &Path, target: &Path) -> Result<bool> {
 
 fn vacant(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists,
-            "目标 PNG 或同名 .png.mcmeta 已存在；请选择新名称。").into()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "目标 PNG 或同名 .png.mcmeta 已存在；请选择新名称。",
+        )
+        .into()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
     }
 }
 
 fn publish_texture_files(path: &Path, png: &[u8], metadata: Option<&[u8]>) -> Result<()> {
-    let name = path.file_name().and_then(|s| s.to_str())
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
         .ok_or_else(|| Error::InvalidAsset("请选择有效的 PNG 文件名。".into()))?;
     let relative = asset_relative(name)?;
-    if relative.components().count() != 1 || name.starts_with('.') || name.contains(['<','>','"','|','?','*']) {
+    if relative.components().count() != 1
+        || name.starts_with('.')
+        || name.contains(['<', '>', '"', '|', '?', '*'])
+    {
         return Err(Error::InvalidAsset("请选择有效的 PNG 文件名。".into()));
     }
-    let parent = path.parent().ok_or_else(|| Error::InvalidAsset("请选择保存目录。".into()))?.canonicalize()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::InvalidAsset("请选择保存目录。".into()))?
+        .canonicalize()?;
     let path = parent.join(&relative);
     let sidecar = parent.join(metadata_relative(&relative));
     vacant(&path)?;
     vacant(&sidecar)?;
     let temp = stage(&parent, png, png_io::MAX_PNG_BYTES)?;
-    let meta_temp = metadata.map(|bytes| stage(&parent, bytes, MAX_METADATA_BYTES)).transpose()?;
+    let meta_temp = metadata
+        .map(|bytes| stage(&parent, bytes, MAX_METADATA_BYTES))
+        .transpose()?;
     vacant(&path)?;
     vacant(&sidecar)?;
     if let Some(meta_temp) = meta_temp {
-        drop(meta_temp.persist_noclobber(&sidecar).map_err(|err| err.error)?);
+        drop(
+            meta_temp
+                .persist_noclobber(&sidecar)
+                .map_err(|err| err.error)?,
+        );
     }
     if let Err(error) = temp.persist_noclobber(&path) {
         if let Some(bytes) = metadata {
             if existing_file(&parent, &metadata_relative(&relative))
-                .and_then(|p| read_limited(&p, MAX_METADATA_BYTES)).ok().as_deref() == Some(bytes) {
+                .and_then(|p| read_limited(&p, MAX_METADATA_BYTES))
+                .ok()
+                .as_deref()
+                == Some(bytes)
+            {
                 fs::remove_file(&sidecar)?;
             }
         }
@@ -705,7 +737,7 @@ mod publish_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let source = root.join("source.png");
-        let pixels = [112,96,80,0,16,32,48,128,90,20,10,255];
+        let pixels = [112, 96, 80, 0, 16, 32, 48, 128, 90, 20, 10, 255];
         let png = png_io::encode_rgba(1, 3, &pixels).unwrap();
         let meta = br#"{"custom":{"key":7},"animation":{"frametime":2,"frames":[0,{"index":1,"time":3,"tag":true}]}}"#;
         publish_texture_files(&source, &png, Some(meta)).unwrap();
@@ -714,20 +746,54 @@ mod publish_tests {
         assert!(import_texture_files(&source, &imported).is_err());
         let mut ws = Workspace::new(&root).unwrap();
         let doc = ws.open("imported.png").unwrap();
-        assert!(ws.export_texture("imported.png", doc.revision, &root.join("clean.png"), None).unwrap());
+        assert!(ws
+            .export_texture("imported.png", doc.revision, &root.join("clean.png"), None)
+            .unwrap());
         assert_eq!(fs::read(root.join("clean.png")).unwrap(), png);
         assert_eq!(fs::read(root.join("clean.png.mcmeta")).unwrap(), meta);
-        let doc = ws.edit("imported.png", doc.revision, &[PixelEdit { x: 0, y: 1, rgba: [2,4,8,96] }]).unwrap();
-        let doc = ws.edit_timeline("imported.png", doc.revision, TimelineAction::Time { step: 1, ticks: Some(11) }).unwrap();
-        assert!(ws.export_texture("imported.png", doc.revision, &root.join("draft.png"), None).unwrap());
-        let anim: serde_json::Value = serde_json::from_slice(&fs::read(root.join("draft.png.mcmeta")).unwrap()).unwrap();
-        assert_eq!(anim["animation"]["frames"][1], serde_json::json!({"index":1,"time":11,"tag":true}));
+        let doc = ws
+            .edit(
+                "imported.png",
+                doc.revision,
+                &[PixelEdit {
+                    x: 0,
+                    y: 1,
+                    rgba: [2, 4, 8, 96],
+                }],
+            )
+            .unwrap();
+        let doc = ws
+            .edit_timeline(
+                "imported.png",
+                doc.revision,
+                TimelineAction::Time {
+                    step: 1,
+                    ticks: Some(11),
+                },
+            )
+            .unwrap();
+        assert!(ws
+            .export_texture("imported.png", doc.revision, &root.join("draft.png"), None)
+            .unwrap());
+        let anim: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("draft.png.mcmeta")).unwrap()).unwrap();
+        assert_eq!(
+            anim["animation"]["frames"][1],
+            serde_json::json!({"index":1,"time":11,"tag":true})
+        );
         assert_eq!(anim["custom"]["key"], 7);
-        let changed = png_io::decode(&fs::read(root.join("draft.png")).unwrap()).unwrap().rgba;
-        assert_eq!(changed, [112,96,80,0,2,4,8,96,90,20,10,255]);
+        let changed = png_io::decode(&fs::read(root.join("draft.png")).unwrap())
+            .unwrap()
+            .rgba;
+        assert_eq!(changed, [112, 96, 80, 0, 2, 4, 8, 96, 90, 20, 10, 255]);
         let frame = root.join("frame.png");
-        assert!(!ws.export_texture("imported.png", doc.revision, &frame, Some(2)).unwrap());
-        assert_eq!(png_io::decode(&fs::read(frame).unwrap()).unwrap().rgba, [90,20,10,255]);
+        assert!(!ws
+            .export_texture("imported.png", doc.revision, &frame, Some(2))
+            .unwrap());
+        assert_eq!(
+            png_io::decode(&fs::read(frame).unwrap()).unwrap().rgba,
+            [90, 20, 10, 255]
+        );
         assert!(!root.join("frame.png.mcmeta").exists());
         assert_eq!(fs::read(&imported).unwrap(), png);
         assert_eq!(fs::read(root.join("imported.png.mcmeta")).unwrap(), meta);
@@ -763,21 +829,21 @@ mod publish_tests {
         let png = dir.path().join("icon.png");
         let sidecar = dir.path().join("icon.png.mcmeta");
         fs::write(&sidecar, b"orphan").unwrap();
-        assert!(publish_new_png(&png, 1, 1, &[1,2,3,128]).is_err());
+        assert!(publish_new_png(&png, 1, 1, &[1, 2, 3, 128]).is_err());
         assert!(!png.exists());
         assert_eq!(fs::read(&sidecar).unwrap(), b"orphan");
         fs::remove_file(&sidecar).unwrap();
-        let exact = [16,32,48,128,112,96,80,0];
+        let exact = [16, 32, 48, 128, 112, 96, 80, 0];
         publish_new_png(&png, 2, 1, &exact).unwrap();
         let old = fs::read(&png).unwrap();
         assert_eq!(png_io::decode(&old).unwrap().rgba, exact);
-        assert!(publish_new_png(&png, 1, 1, &[0;4]).is_err());
+        assert!(publish_new_png(&png, 1, 1, &[0; 4]).is_err());
         assert_eq!(fs::read(&png).unwrap(), old);
         assert!(!sidecar.exists());
         #[cfg(windows)]
         {
-            assert!(publish_new_png(&dir.path().join("ICON.png"), 1, 1, &[0;4]).is_err());
-            assert!(publish_new_png(&dir.path().join("CON.png"), 1, 1, &[0;4]).is_err());
+            assert!(publish_new_png(&dir.path().join("ICON.png"), 1, 1, &[0; 4]).is_err());
+            assert!(publish_new_png(&dir.path().join("CON.png"), 1, 1, &[0; 4]).is_err());
         }
     }
 }
@@ -812,19 +878,38 @@ impl Document {
             if self.current.source_bit_depth != 8 {
                 return Err(Error::ReadOnly("当前格式不能保真导出 RGBA8 源帧。".into()));
             }
-            let crop = Rect { x: (frame % columns) * width, y: (frame / columns) * height, width, height };
-            return Ok(ExportCandidate { png: png_io::png_region(&self.current, crop)?.into(), metadata: None });
+            let crop = Rect {
+                x: (frame % columns) * width,
+                y: (frame / columns) * height,
+                width,
+                height,
+            };
+            return Ok(ExportCandidate {
+                png: png_io::png_region(&self.current, crop)?.into(),
+                metadata: None,
+            });
         }
         if let Some(error) = &self.current.animation_error {
             return Err(Error::InvalidEdit(format!("先修复动画配置再导出：{error}")));
         }
         let png = if self.current.dirty {
-            let format = self.format.as_ref().ok_or_else(|| Error::ReadOnly("PNG is read-only.".into()))?;
+            let format = self
+                .format
+                .as_ref()
+                .ok_or_else(|| Error::ReadOnly("PNG is read-only.".into()))?;
             Cow::Owned(png_io::encode_saved(&self.current, format)?)
-        } else { Cow::Borrowed(self.initial_png.as_slice()) };
+        } else {
+            Cow::Borrowed(self.initial_png.as_slice())
+        };
         let metadata = if let Some(timeline) = self.timeline.as_ref().filter(|t| t.dirty()) {
-            Some(Cow::Owned(timeline.save_bytes(self.current.width, self.current.height)?.0))
-        } else { self.initial_metadata.as_deref().map(Cow::Borrowed) };
+            Some(Cow::Owned(
+                timeline
+                    .save_bytes(self.current.width, self.current.height)?
+                    .0,
+            ))
+        } else {
+            self.initial_metadata.as_deref().map(Cow::Borrowed)
+        };
         Ok(ExportCandidate { png, metadata })
     }
 

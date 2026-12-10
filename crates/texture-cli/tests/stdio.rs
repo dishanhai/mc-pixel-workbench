@@ -212,12 +212,12 @@ fn handshake_list_and_preview_with_no_disk_side_effects() {
             "propose_edit"
         ]
     );
-    let capabilities = client.tool("list_assets",json!({}));
+    let capabilities = client.tool("list_assets", json!({}));
     let data = &capabilities["structuredContent"];
     assert!(data["sessionId"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(data["capabilities"]["commitMode"], "explicit_target");
-    assert_eq!(data["diskSaveEnabled"],false);
-    assert_eq!(data["capabilities"]["maxEditPixels"],4096);
+    assert_eq!(data["diskSaveEnabled"], false);
+    assert_eq!(data["capabilities"]["maxEditPixels"], 4096);
     let id = client.asset();
     let animation = client.tool(
         "inspect_asset",
@@ -765,7 +765,10 @@ mod desktop_link {
         assert_eq!(commit["annotations"]["readOnlyHint"], true);
         assert_eq!(commit["annotations"]["destructiveHint"], false);
         let public_receipt = client.tool("list_assets", json!({}));
-        assert_eq!(public_receipt["structuredContent"]["sessionId"], "public-session-fixture");
+        assert_eq!(
+            public_receipt["structuredContent"]["sessionId"],
+            "public-session-fixture"
+        );
         assert!(!public_receipt.to_string().contains("fixture_first"));
         let id = client.asset();
         assert_eq!(id, ASSET);

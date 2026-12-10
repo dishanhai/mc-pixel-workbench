@@ -1,5 +1,5 @@
-use super::{Document, Workspace, asset_relative, file_relative, linked};
-use crate::{Error, Finding, Result, Snapshot, animation, audit, png_io};
+use super::{asset_relative, file_relative, linked, Document, Workspace};
+use crate::{animation, audit, png_io, Error, Finding, Result, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -570,7 +570,7 @@ fn peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PixelEdit, TimelineAction, publish_new_png};
+    use crate::{publish_new_png, PixelEdit, TimelineAction};
 
     fn draft(value: u8) -> HealthDraft {
         HealthDraft {
@@ -601,16 +601,14 @@ mod tests {
             height: 2,
             rgba: vec![0; 15],
         };
-        assert!(
-            HealthRun::start(
-                4,
-                HealthRequest::Changed {
-                    draft: Some(invalid)
-                },
-                None
-            )
-            .is_err()
-        );
+        assert!(HealthRun::start(
+            4,
+            HealthRequest::Changed {
+                draft: Some(invalid)
+            },
+            None
+        )
+        .is_err());
         let escaped = HealthRequest::Selected {
             asset_id: "../outside.png".into(),
             expected_revision: 1,

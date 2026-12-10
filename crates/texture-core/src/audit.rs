@@ -153,11 +153,20 @@ fn visible(pixel: &[u8]) -> [u8; 4] {
 }
 
 pub(crate) fn health_duplicate(
-    sheet: &Snapshot, bytes: &[u8], other: &Snapshot, other_bytes: &[u8], other_opened: bool,
+    sheet: &Snapshot,
+    bytes: &[u8],
+    other: &Snapshot,
+    other_bytes: &[u8],
+    other_opened: bool,
 ) -> Option<Finding> {
     if (sheet.width, sheet.height) != (other.width, other.height)
-        || !sheet.rgba.as_chunks::<4>().0.iter().zip(other.rgba.as_chunks::<4>().0)
-            .all(|(a,b)| visible(a) == visible(b))
+        || !sheet
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(other.rgba.as_chunks::<4>().0)
+            .all(|(a, b)| visible(a) == visible(b))
     {
         return None;
     }

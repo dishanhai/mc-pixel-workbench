@@ -196,7 +196,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PixelEdit, publish_new_png};
+    use crate::{publish_new_png, PixelEdit};
     use std::fs;
 
     fn ids(quads: [Quadrant; 4]) -> [u32; 4] {

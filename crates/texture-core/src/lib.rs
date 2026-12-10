@@ -18,7 +18,10 @@ pub use project_palette::{
     ProjectPalette,
 };
 pub use timeline::{TimelineAction, TimelineView};
-pub use workspace::{import_texture_files, publish_new_png, ConnectedPattern, ConnectedPreview, HealthAction, HealthDraft, HealthReceipt, HealthRequest, HealthRun, Workspace};
+pub use workspace::{
+    import_texture_files, publish_new_png, ConnectedPattern, ConnectedPreview, HealthAction,
+    HealthDraft, HealthReceipt, HealthRequest, HealthRun, Workspace,
+};
 
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
