@@ -22,6 +22,7 @@ use texture_core::{
 };
 use texture_link::{workspace_key, DesktopServer, LinkError, Method, Request};
 
+mod version_compare;
 use proposal_link::{Activity, Inbox, Proposal};
 
 const INBOX_EVENT: &str = "mcp-inbox-changed";
@@ -83,6 +84,78 @@ async fn connected_preview(
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_HEALTH_ID: AtomicU64 = AtomicU64::new(1);
 
+static NEXT_COMPARISON_ID: AtomicU64 = AtomicU64::new(1);
+
+fn version_root(state: &Store, session_id: u64) -> Cmd<Option<PathBuf>> {
+    let state = state_lock(state)?;
+    health_session(state.session.as_ref(), session_id)?;
+    Ok(state.session.as_ref().map(|s| s.root.clone()))
+}
+
+#[tauri::command]
+async fn version_refs(state: State<'_, Store>, session_id: u64) -> Cmd<Vec<String>> {
+    let Some(root) = version_root(&state, session_id)? else { return Ok(Vec::new()); };
+    let refs = version_compare::refs(&root)?;
+    version_root(&state, session_id)?;
+    Ok(refs)
+}
+
+#[tauri::command]
+async fn version_compare(state: State<'_, Store>, session_id: u64, ours: String, theirs: String, asset_id: String) -> Cmd<version_compare::Review> {
+    let root = version_root(&state, session_id)?.ok_or_else(|| Failure::new("NO_WORKSPACE", "Open a workspace first."))?;
+    let args = version_compare::Request { ours, theirs, asset_id };
+    let mut review = version_compare::compare(&root, &args)?;
+    let mut state = state_lock(&state)?;
+    health_session(state.session.as_ref(), session_id)?;
+    state.version = if review.comparison.candidate().is_some() {
+        let id = NEXT_COMPARISON_ID.fetch_add(1, Ordering::Relaxed).to_string();
+        review.comparison_id = Some(id.clone());
+        Some(version_compare::Pending { id, session_id, args, refs: review.refs.clone() })
+    } else {
+        None
+    };
+    Ok(review)
+}
+
+#[tauri::command]
+async fn version_compare_copies(app: AppHandle, state: State<'_, Store>, session_id: u64) -> Cmd<Option<version_compare::Review>> {
+    version_root(&state, session_id)?;
+    let pick = |title: &str| app.dialog().file().set_title(title).add_filter("PNG", &["png"]).blocking_pick_file().map(dialog_path).transpose();
+    let Some(a) = pick("选择左侧 PNG")? else { return Ok(None); };
+    let Some(b) = pick("选择右侧 PNG")? else { return Ok(None); };
+    let review = version_compare::copies(&a, &b)?;
+    let mut state = state_lock(&state)?;
+    health_session(state.session.as_ref(), session_id)?;
+    state.version = None;
+    Ok(Some(review))
+}
+
+#[tauri::command]
+async fn version_save_candidate(app: AppHandle, state: State<'_, Store>, session_id: u64, comparison_id: String) -> Cmd<Option<String>> {
+    let root = version_root(&state, session_id)?.ok_or_else(|| Failure::new("NO_WORKSPACE", "Open a workspace first."))?;
+    let pending = {
+        let guard = state_lock(&state)?;
+        guard.version.as_ref().filter(|p| p.id == comparison_id && p.session_id == session_id).cloned()
+            .ok_or_else(|| Failure::new("STALE_COMPARISON", "Compare the refs again."))?
+    };
+    let name = pending.args.asset_id.rsplit('/').next().unwrap_or("candidate.png");
+    let Some(target) = app.dialog().file().set_title("另存合并候选").add_filter("PNG", &["png"]).set_file_name(name).blocking_save_file() else {
+        return Ok(None);
+    };
+    let path = dialog_path(target)?;
+    let path = version_compare::outside_repo(&root, &path)?;
+    let reviewed = version_compare::compare(&root, &pending.args)?;
+    let candidate = reviewed.comparison.candidate().filter(|_| reviewed.refs == pending.refs)
+        .ok_or_else(|| Failure::new("STALE_COMPARISON", "Git refs moved or the candidate is unavailable. Compare again."))?;
+    let guard = state_lock(&state)?;
+    health_session(guard.session.as_ref(), session_id)?;
+    if !guard.version.as_ref().is_some_and(|p| p.id == comparison_id && p.session_id == session_id) {
+        return Err(Failure::new("STALE_COMPARISON", "The comparison is no longer current."));
+    }
+    texture_core::publish_version_pair(&path, candidate)?;
+    Ok(path.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
 #[derive(Serialize)]
 struct Failure {
     code: String,
@@ -122,6 +195,7 @@ struct Session {
 struct Desktop {
     session: Option<Session>,
     health: Option<(u64, HealthRun)>,
+    version: Option<version_compare::Pending>,
     listening: bool,
     link_error: Option<String>,
 }
@@ -911,6 +985,10 @@ fn main() {
             health_step,
             health_control,
             set_mcp_enabled,
+            version_refs,
+            version_compare,
+            version_compare_copies,
+            version_save_candidate,
             mcp_proposal,
             apply_mcp_proposal,
             reject_mcp_proposal,

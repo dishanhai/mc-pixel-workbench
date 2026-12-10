@@ -9,7 +9,7 @@ const MAX_EDGE: u32 = 8192;
 const MAX_PIXELS: u64 = 1024 * 1024;
 const MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Format {
     color: ColorType,
     // Byte-for-byte safe, pre-IDAT chunks from editable sources.
@@ -156,6 +156,15 @@ pub(crate) fn encode_saved(snapshot: &Snapshot, format: &Format) -> Result<Vec<u
 
 pub(crate) fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     encode(width, height, rgba, ColorType::Rgba, &[])
+}
+
+pub(crate) fn encode_preserving(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    format: &Format,
+) -> Result<Vec<u8>> {
+    encode(width, height, rgba, format.color, &format.metadata)
 }
 
 fn encode(

@@ -23,10 +23,10 @@ try{
  const send=(method,params={})=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,[resolve,reject]);ws.send(JSON.stringify({id,method,params}));});
  async function read(expression){const r=await send("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;}
  const click=label=>read('(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(label)+'||b.getAttribute("aria-label")==='+JSON.stringify(label)+'); if(!b||b.disabled)return false;b.click();return true;})()');
- async function ownPicker(file, inputId=1001){
+ async function ownPicker(file, inputId=1001, title=null){
  const ps = [
  '$ErrorActionPreference="Stop"; Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;',
- '$pidOwn='+app.pid+';$fixture='+JSON.stringify(file).replaceAll("\\\\","\\")+';',
+ '$pidOwn='+app.pid+';$fixture='+JSON.stringify(file).replaceAll("\\\\","\\")+';$title='+JSON.stringify(title??"")+';',
  'Add-Type -TypeDefinition @\'',
  'using System; using System.Text; using System.Runtime.InteropServices;',
  'public static class OwnPicker {',
@@ -48,13 +48,14 @@ try{
  '$R=[System.Windows.Automation.AutomationElement];$S=[System.Windows.Automation.TreeScope];$P=[System.Windows.Automation.PropertyCondition];',
  '$until=(Get-Date).AddSeconds(12); do {',
  ' foreach($w in $R::RootElement.FindAll($S::Children,$P::new($R::ProcessIdProperty,$pidOwn))){',
- '  if($w.Current.ClassName -eq "#32770" -and [OwnPicker]::Open([IntPtr]$w.Current.NativeWindowHandle,$fixture,' + inputId + ')){exit 0}',
+ '  if($w.Current.ClassName -eq "#32770" -and (!$title -or $w.Current.Name -eq $title) -and [OwnPicker]::Open([IntPtr]$w.Current.NativeWindowHandle,$fixture,' + inputId + ')){exit 0}',
  ' } Start-Sleep -Milliseconds 150;',
  '} while((Get-Date) -lt $until); exit 6;'
  ].join("\n");
  await new Promise((ok,bad)=>execFile("powershell.exe",["-NoProfile","-EncodedCommand",Buffer.from(ps,"utf16le").toString("base64")],{windowsHide:true,timeout:18500},(e,stdout,stderr)=>e?bad(Error("Native picker exit "+e.code+" "+stdout.slice(0,2500)+" "+stderr)):ok(stdout)));
  }
  await wait(()=>read('Boolean(document.querySelector("h1"))'));
+ if (!process.argv.includes("--versions")) {
  assert.ok(await click("新建 PNG"));
  assert.ok(await click("创建草稿"));
  assert.equal(await read('document.querySelector(".view-label").textContent.includes("16 × 16")'),true);
@@ -293,4 +294,80 @@ try{
   console.log(JSON.stringify({status:"PASS",phase:"3.4 native CTM",dir,checks:["actual GTCEu base and LDLib atlas","shared-edge atlas coordinates verified","explicit preview and inner corner","source PNG and sidecar unchanged"]}));
  }
  console.log(JSON.stringify({status:"PASS",dir,checks:["native save picker","new 16x16 draft","alpha 128 pencil","selection preview/apply","undo/redo","PNG reopened exact","no sidecar"]}));
+ }
+ if (process.argv.includes("--versions")) {
+  const repo=await mkdtemp(join(tmpdir(),"pixel-versions-native-")), name="versioned.png", asset=join(repo,name);
+  const out=join(dir,"merged-candidate.png");
+  const base=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAYAAADkOT91AAAAAXNSR0IArs4c6QAAAHFJREFUeAEBZgCZ/wCqAAD/qgAA/wAAqv8AAKr/AKoAAP+qAAD/AACq/wAAqv8AqgAA/6oAAP8AAKr/AACq/wAQIDCAcGBQAACqAP8AqgD/AERVZv+qu8x/AKoA/wCqAP8AAAAAAHMp5f8AqgD/AKoA/7NjJxHwLGdpAAAAAElFTkSuQmCC","base64");
+  const mine=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAYAAADkOT91AAAAAXNSR0IArs4c6QAAADRJREFUeJxjWMXA8B+EGRhWQTBhAUEl44aChAAgm+E/GLuEpv1ftftMPVwABIo1n/6HCQAAtIcnF09iAKIAAAAASUVORK5CYII=","base64");
+  const otherPixel=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAYAAADkOT91AAAAAXNSR0IArs4c6QAAADRJREFUeJxjWMXA8B+EGRhWQTBhgdC08oaChAAgm+E/GLuEpv1ftftMPVwABIo1n/6HCQAA25Mn46o3vZQAAAAASUVORK5CYII=","base64");
+  const metadata=(ticks)=>JSON.stringify({animation:{width:2,height:3,frametime:2,frames:[3,0,{index:3,time:ticks}],interpolate:true},fixture_note:{preserveMe:true}},null,2)+"\n";
+  const gitEnv=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.toUpperCase().startsWith("GIT_")));
+  Object.assign(gitEnv,{GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"NUL",GIT_TEMPLATE_DIR:""});
+  async function git(...args) {
+   return await new Promise((ok,fail)=>execFile("git",["-c","user.email=qa@example.invalid","-c","user.name=Workbench QA","-c","core.hooksPath=nonexistent-qa-hooks","-c","commit.gpgsign=false",...args],{cwd:repo,env:gitEnv,windowsHide:true,timeout:15000},(e,stdout,stderr)=>e?fail(Error(stderr||e.message)):ok(stdout.trim())));
+  }
+  async function pair(png,sidecar) { await writeFile(asset,png); await writeFile(asset+".mcmeta",sidecar); }
+  async function snapshot(message) { await git("add","--",name,name+".mcmeta"); await git("commit","-qm",message); }
+  await git("init","-q","-b","base");
+  await pair(base,metadata(7)); await snapshot("Fixture base");
+  await git("switch","-qc","mine","base"); await pair(mine,metadata(7)); await snapshot("Mine edits F2");
+  await git("switch","-qc","theirs","base"); await pair(base,metadata(9)); await snapshot("Theirs edits timing");
+  await git("switch","-qc","collision","base"); await pair(otherPixel,metadata(7)); await snapshot("Collision edits same physical pixel");
+  const mineHead=await git("rev-parse","mine"), otherHead=await git("rev-parse","collision");
+  const crossLeft=await git("commit-tree","mine^{tree}","-p",mineHead,"-p",otherHead,"-m","Cross left");
+  const crossRight=await git("commit-tree","collision^{tree}","-p",otherHead,"-p",mineHead,"-m","Cross right");
+  await git("update-ref","refs/heads/cross-left",crossLeft);
+  await git("update-ref","refs/heads/cross-right",crossRight);
+  assert.equal((await git("merge-base","--all",crossLeft,crossRight)).split(/\r?\n/).length,2);
+  await git("switch","-q","mine"); await pair(mine,metadata(11)); // Deliberately uncommitted; comparison must read commit objects.
+  const indexBefore=await readFile(join(repo,".git","index"));
+  const head=await git("rev-parse","HEAD");
+  await wait(()=>click("打开 PNG")); await ownPicker(asset,1148);
+  await wait(()=>read('document.querySelector(".file-title")?.textContent.includes("versioned.png")'));
+  await wait(()=>click("版本对照"));
+  const dialog=()=>read('document.querySelector("#version-title")?.closest("dialog")?.innerText');
+  async function selectBranch(label,value) {
+   return await read('(()=>{const s=document.querySelector('+JSON.stringify('[aria-label="'+label+'"]')+');if(!s)return false;const o=[...s.options].find(o=>o.textContent.includes('+JSON.stringify(value)+'));if(!o)return false;s.value=o.value;s.dispatchEvent(new Event("change",{bubbles:true}));return true;})()');
+  }
+  await wait(()=>selectBranch("本方 Git 引用","mine"));
+  await wait(()=>selectBranch("对方 Git 引用","theirs"));
+  await wait(()=>click("比较版本"));
+  await wait(()=>read('[...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="另存候选"&&!b.disabled)'));
+  await writeFile(join(dir,"versions-mergeable.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+  await wait(()=>click("另存候选")); await ownPicker(out,1001);
+  await wait(async()=>{try{return (await readFile(out+".mcmeta","utf8"))===metadata(9);}catch{return false;}});
+  await wait(()=>selectBranch("对方 Git 引用","collision"));
+  await wait(()=>click("比较版本"));
+  const conflict=await wait(async()=>{const text=await dialog();return text?.includes("冲突 1")?text:false;});
+  assert.match(conflict,/F2/);
+  assert.match(conflict,/0\s*[,，]\s*3/);
+  assert.ok(await read('![...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="另存候选"&&!b.disabled)'));
+  await writeFile(join(dir,"versions-conflict.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+  await wait(()=>selectBranch("本方 Git 引用","cross-left"));
+  await wait(()=>selectBranch("对方 Git 引用","cross-right"));
+  await wait(()=>click("比较版本"));
+  await wait(async()=>(await dialog())?.includes("仅双向对照"));
+  assert.ok(await read('![...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="另存候选"&&!b.disabled)'));
+  assert.equal(await git("rev-parse","HEAD"),head);
+  assert.deepEqual(await readFile(join(repo,".git","index")),indexBefore);
+  assert.deepEqual(await readFile(asset),mine);
+  assert.equal(await readFile(asset+".mcmeta","utf8"),metadata(11));
+  await wait(()=>click("关闭版本对照"));
+  await wait(()=>read('!document.querySelector(".version-dialog[open]")'));
+  await wait(()=>click("打开 PNG")); await ownPicker(out,1148);
+  await wait(()=>read('document.querySelector(".file-title")?.textContent.includes("merged-candidate.png")'));
+  const merged=await read('__TAURI_INTERNALS__.invoke("open_texture",{assetId:"merged-candidate.png"})');
+  assert.deepEqual(merged.rgba.slice(48,52),[17,34,51,128]);
+  assert.equal(merged.animation.frames.at(-1).time,9);
+  await wait(()=>click("版本对照"));
+  await wait(()=>read('[...document.querySelectorAll("button[aria-pressed=true]")].some(b=>b.textContent.trim()==="两个 PNG 副本")'));
+  await wait(()=>click("选择两个 PNG")); await ownPicker(out,1148,"选择左侧 PNG"); await ownPicker(asset,1148,"选择右侧 PNG");
+  await wait(()=>read('document.querySelectorAll(".version-dialog[open] .version-previews > figure").length===2')).catch(async error=>{
+   console.log(await dialog()); throw error;
+  });
+  assert.match(await dialog(),/仅双向对照/);
+  assert.ok(await read('![...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="另存候选"&&!b.disabled)'));
+  console.log(JSON.stringify({status:"PASS",phase:"3.7 native versions",dir,checks:["real local refs","candidate keeps exact .mcmeta bytes and changed F2 pixels","same-pixel conflict points to F2","two real merge bases allow comparison only","uncommitted worktree and Git index unchanged","two unversioned input copies offer no merge"]}));
+ }
 }finally{cli?.kill();ws?.close();app.kill();}

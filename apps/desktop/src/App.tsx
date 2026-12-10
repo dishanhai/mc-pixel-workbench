@@ -10,6 +10,7 @@ import { cssRgb, fitFrame } from "./pixels.ts";
 import { McpDock } from "./McpDock.tsx";
 import { ConnectedPane } from "./ConnectedPane.tsx";
 import { MaterialHealth } from "./MaterialHealth.tsx";
+import { VersionDialog } from "./VersionDialog.tsx";
 import type { HealthAsset, HealthScope } from "./material-health.ts";
 import { healthRequest, locateHealthAsset, NEW_HEALTH_ASSET } from "./material-health.ts";
 import { candidateFrames, candidatePreview, matchesCandidate } from "./mcp-preview.ts";
@@ -54,6 +55,7 @@ export function App() {
   const newDialog = useRef<HTMLDialogElement>(null);
   const transferDialog = useRef<HTMLDialogElement>(null);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [versionOpen, setVersionOpen] = useState(false);
   const [healthOpen, setHealthOpen] = useState(false);
   const [healthScope, setHealthScope] = useState<HealthScope>("selected");
   const [exportFrame, setExportFrame] = useState(-1);
@@ -581,7 +583,7 @@ export function App() {
     const key = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLElement && event.target.closest(".palette-pane,.animation-editor,.copy-edit")) return;
       const editable = event.target instanceof HTMLElement && event.target.closest("input,textarea,[contenteditable]");
-      if (event.isComposing || event.keyCode === 229 || confirm || newSize || transferOpen || healthOpen) return;
+      if (event.isComposing || event.keyCode === 229 || confirm || newSize || transferOpen || healthOpen || versionOpen) return;
       const value = event.key.toLowerCase();
       const command = event.ctrlKey || event.metaKey;
       if (command && value === "s") { event.preventDefault(); save(); }
@@ -642,6 +644,8 @@ export function App() {
         <button className="btn" title="Ctrl+O" disabled={Boolean(busy)} onClick={pickPng}><Icon name="file"/> 打开 PNG</button>
         <button className="btn" disabled={Boolean(busy || copy || imageDraft || activePreview)}
           onClick={() => { if (!working.current && !live.current.stroke) setTransferOpen(true); }}>导入 / 导出</button>
+        <button className="btn" disabled={!native || Boolean(busy)}
+          onClick={() => { if (!working.current && !live.current.stroke) setVersionOpen(true); }}><Icon name="diff"/> 版本对照</button>
         <button className="btn primary" title="Ctrl+S" disabled={!canSave} onClick={save}><Icon name="save"/> 保存</button>
       </div>
     </header>
@@ -822,6 +826,9 @@ export function App() {
       <span className="mono">{point ? "X " + point.x + "  Y " + point.y : recordStatus(visibleDoc)}</span>
       <span className="status-local"><Icon name="lock" size={13}/> 本地工作区</span>
     </footer>
+
+    {versionOpen && <VersionDialog key={project?.sessionId ?? 0} sessionId={project?.sessionId ?? 0}
+      initialAsset={imageDraft ? "" : doc?.assetId ?? ""} onClose={() => setVersionOpen(false)}/>}
 
     <MaterialHealth key={project?.sessionId ?? "standalone:" + draftGeneration.current} sessionId={project?.sessionId ?? 0} open={healthOpen}
       scope={healthScope} requests={healthRequests} draft={healthRequests.changed?.scope === "changed" ? healthRequests.changed.draft : undefined}

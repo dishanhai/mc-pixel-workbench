@@ -18,7 +18,7 @@ pub use connected::{ConnectedPattern, ConnectedPreview};
 pub use health::{HealthAction, HealthDraft, HealthReceipt, HealthRequest, HealthRun};
 
 const LOCK_NAME: &str = ".mc-pixel-workspace.lock";
-const MAX_METADATA_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_METADATA_BYTES: u64 = 256 * 1024;
 const MAX_OPEN: usize = 32;
 const MAX_ASSETS: usize = 20_000;
 const MAX_CHANGES: usize = 65_536;
@@ -679,7 +679,11 @@ fn vacant(path: &Path) -> Result<()> {
     }
 }
 
-fn publish_texture_files(path: &Path, png: &[u8], metadata: Option<&[u8]>) -> Result<()> {
+pub(crate) fn publish_texture_files(
+    path: &Path,
+    png: &[u8],
+    metadata: Option<&[u8]>,
+) -> Result<()> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())

@@ -6,7 +6,9 @@ mod palette;
 mod png_io;
 mod project_palette;
 mod timeline;
+mod version_merge;
 mod workspace;
+pub use version_merge::{compare_versions, publish_version_pair, TexturePair, VersionComparison};
 
 pub use audit::audit_snapshot;
 pub use palette::{

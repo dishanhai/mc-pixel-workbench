@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { Connected, Pattern } from "./connected.ts";
+import type { VersionCompare } from "./version-compare.ts";
 import type { HealthDraft, HealthProgress, HealthRequest, HealthStart } from "./material-health.ts";
 
 export type RGBA = [number, number, number, number];
@@ -132,6 +133,12 @@ export const api = {
     invoke<HealthProgress>("health_step", { sessionId, runId }),
   healthControl: (sessionId: number, runId: number, action: "pause" | "resume" | "cancel", draft?: HealthDraft, expectedRevision?: number) =>
     invoke<HealthProgress>("health_control", { sessionId, runId, action, draft, expectedRevision }),
+  versionRefs: (sessionId: number) => invoke<string[]>("version_refs", { sessionId }),
+  versionCompare: (sessionId: number, assetId: string, ours: string, theirs: string) =>
+    invoke<VersionCompare>("version_compare", { sessionId, assetId, ours, theirs }),
+  versionCompareCopies: (sessionId: number) => invoke<VersionCompare | null>("version_compare_copies", { sessionId }),
+  versionSaveCandidate: (sessionId: number, comparisonId: string) =>
+    invoke<string | null>("version_save_candidate", { sessionId, comparisonId }),
   pickWorkspace: () => invoke<Project | null>("pick_workspace"),
   pickTexture: () => invoke<{ project: Project; snapshot: Snapshot } | null>("pick_texture"),
   closeWorkspace: () => invoke<void>("close_workspace"),
