@@ -21,3 +21,5 @@ cargo build --locked --features tauri/custom-protocol
 ```
 
 在项目根目录运行 `node scripts/check-timeline-ui.mjs`：使用独立 Chromium 配置运行生产前端，IPC 为夹具，覆盖播放与编辑独立、时长、排序、绝对 tick 对照、切换后草稿保留、只保存时序、另存冲突保留和画布唯一性。Rust 测试使用真实临时 PNG/sidecar，并单独验证磁盘边界。
+
+Windows 实机冒烟：在项目根目录运行 `node scripts/check-timeline-native-windows.mjs`。启动刚构建的原生 EXE 与独立 WebView2，操作其文件选择器和时间轴，用副本校验真实 PNG 和元数据。脚本需在有 Windows 图形桌面的会话中运行。
