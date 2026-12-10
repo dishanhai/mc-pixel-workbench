@@ -38,7 +38,7 @@ npm run tauri dev
 - `mc-pixel-workbench-windows-x64-setup-attempt-*`：解压后是桌面工作台的 `*_x64-setup.exe`（NSIS）。
 - `mc-pixel-cli-windows-x64-attempt-*`：解压后是可单独使用的 `mc-pixel.exe`，用于 CLI 与 MCP，不需要安装桌面工作台。
 
-产物仅在私有仓库 Actions 内保存 30 天，不会自动发布 Release，也不会自动安装。桌面安装包未做代码签名，运行依赖 WebView2；该流程只面向 Windows x64。
+Actions 构建产物保留 30 天，不会自动发布或安装。正式发布包请见 [Releases](https://github.com/dishanhai/mc-pixel-workbench/releases)。桌面安装包未做代码签名，运行依赖 WebView2；该流程只面向 Windows x64。
 
 如果需要从源码手动生成相同产物，在仓库根目录运行：
 

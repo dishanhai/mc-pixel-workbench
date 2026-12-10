@@ -7,11 +7,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::Security::{
-    Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
-    },
-    DACL_SECURITY_INFORMATION,
+    Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+    EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE,
+    ACL, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
 struct Host(Child);
 
@@ -98,8 +98,25 @@ fn subprocess_server() {
     });
 }
 
+// Only wait for the previous connection to release the one listener slot.
+// Once acquired, malformed test traffic is sent exactly once.
+async fn open_test_client(endpoint: &str) -> NamedPipeClient {
+    timeout(OPEN_WAIT, async {
+        loop {
+            match connect_at(endpoint) {
+                Err(error) if error.code == "DESKTOP_LINK_BUSY" => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                ready => break ready.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("listener did not make a test connection available")
+}
+
 async fn raw_result(endpoint: &str, bytes: &[u8]) -> ReplyBody {
-    let mut pipe = connect_at(endpoint).unwrap();
+    let mut pipe = open_test_client(endpoint).await;
     verify_server(&pipe, &current_sid().unwrap()).unwrap();
     pipe.write_all(bytes).await.unwrap();
     let reply = read_frame::<Reply, _>(&mut pipe, MAX_RESPONSE_BYTES, CLIENT_TIMEOUT)
@@ -149,8 +166,6 @@ fn cross_process_native_link() {
         assert_eq!(unverified.code, "UNVERIFIED_DESKTOP");
 
         // On a malformed connection the listener must recover, not exit or dispatch a mutation.
-        // The previous unverified client sent nothing; give its disconnect event time to be handled.
-        tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(code(raw_result(addr, b"not JSON\n").await), "INVALID_FRAME");
         let bad_method = format!(
             "{{\"version\":1,\"request\":{{\"workspaceKey\":\"{key}\",\"method\":\"save\",\"params\":{{}}}}}}\n"
@@ -171,7 +186,7 @@ fn cross_process_native_link() {
         assert_eq!(too_much.code, "RESPONSE_TOO_LARGE");
 
         // A client holding an incomplete request cannot indefinitely monopolize the only slot.
-        let mut idle = connect_at(addr).unwrap();
+        let mut idle = open_test_client(addr).await;
         idle.write_all(b"{").await.unwrap();
         let busy = exchange(addr, &sid, make(&key, Method::Probe, json!({})))
             .await
@@ -210,30 +225,78 @@ fn kernel_pipe_acl_has_only_system_and_the_current_user() {
         0
     );
     let _descriptor = LocalMemory(descriptor);
-    let mut encoded = null_mut();
-    let mut size = 0;
-    // SAFETY: descriptor is live; encoded and size are valid out parameters.
+    let expected_sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut expected_descriptor = null_mut();
+    // SAFETY: expected_sddl is NUL-terminated and the output is valid.
     assert_ne!(
         unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                expected_sddl.as_ptr(),
                 SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut encoded,
-                &mut size,
+                &mut expected_descriptor,
+                null_mut(),
             )
         },
         0
     );
-    let _encoded = LocalMemory(encoded.cast());
-    // SAFETY: Win32 provided a writable UTF-16 allocation of size code units including NUL.
-    let sddl =
-        unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(encoded, size as usize)) };
-    let account = if sid == "S-1-5-18" { "SY" } else { &sid };
-    // The kernel expands GENERIC_ALL to FILE_ALL_ACCESS on this file object.
-    let expected = format!("D:P(A;;FA;;;SY)(A;;FA;;;{account})");
-    assert!(
-        sddl.trim_end_matches('\0') == expected,
-        "unexpected pipe ACL trustees or permissions"
-    );
+    let _expected_descriptor = LocalMemory(expected_descriptor);
+
+    // Compare trustees as binary SIDs rather than their SDDL spellings: Windows
+    // can format the current runner's SID as an alias and reorder equivalent ACEs.
+    // SAFETY: these descriptors and their DACL/ACE storage are live until the test ends.
+    unsafe {
+        let mut control = 0;
+        let mut revision = 0;
+        assert_ne!(
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision),
+            0
+        );
+        assert_ne!(control & SE_DACL_PROTECTED, 0);
+        let read_dacl = |descriptor| {
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut acl: *mut ACL = null_mut();
+            assert_ne!(
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+                0
+            );
+            assert_ne!(present, 0);
+            assert!(!acl.is_null());
+            acl
+        };
+        let actual = read_dacl(descriptor);
+        let expected = read_dacl(expected_descriptor);
+        assert_eq!((*actual).AceCount, 2);
+        assert_eq!((*expected).AceCount, 2);
+        let read_ace = |acl: *mut ACL, index| {
+            let mut ace = null_mut();
+            assert_ne!(GetAce(acl, index, &mut ace), 0);
+            assert!(!ace.is_null());
+            ace.cast::<ACCESS_ALLOWED_ACE>()
+        };
+        let mut seen = [false; 2];
+        for index in 0..2 {
+            let actual_ace = read_ace(actual, index);
+            assert_eq!(
+                u32::from((*actual_ace).Header.AceType),
+                0 // ACCESS_ALLOWED_ACE_TYPE
+            );
+            assert_eq!((*actual_ace).Header.AceFlags, 0);
+            assert_eq!((*actual_ace).Mask, FILE_ALL_ACCESS);
+            let trustee = std::ptr::addr_of_mut!((*actual_ace).SidStart).cast();
+            let matched = (0..2).find(|&candidate| {
+                let expected_ace = read_ace(expected, candidate as u32);
+                !seen[candidate]
+                    && EqualSid(
+                        trustee,
+                        std::ptr::addr_of_mut!((*expected_ace).SidStart).cast(),
+                    ) != 0
+            });
+            seen[matched.expect("unexpected pipe ACL trustee")] = true;
+        }
+        assert!(seen.into_iter().all(|match_found| match_found));
+    }
 }
