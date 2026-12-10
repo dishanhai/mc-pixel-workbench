@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
 };
 
@@ -155,6 +155,7 @@ fn visible(pixel: &[u8]) -> [u8; 4] {
 pub(crate) fn health_duplicate(
     sheet: &Snapshot,
     bytes: &[u8],
+    sheet_opened: bool,
     other: &Snapshot,
     other_bytes: &[u8],
     other_opened: bool,
@@ -181,7 +182,7 @@ pub(crate) fn health_duplicate(
         severity: "notice".into(),
         certainty: "confirmed".into(),
         message: "Same visible texels. PNG bytes and known timing are independent; this does not establish equivalent metadata, usage, or safe replacement.".into(),
-        assets: vec![location(sheet, sheet.revision != 0, None, full(sheet)), location(other, other_opened, None, full(other))],
+        assets: vec![location(sheet, sheet_opened, None, full(sheet)), location(other, other_opened, None, full(other))],
         evidence: json!({
             "samePngBytes": exact, "sameRGBA": sheet.rgba == other.rgba,
             "sameKnownAnimationTiming": timing, "ignoredRgbWhereAlphaIsZero": true,

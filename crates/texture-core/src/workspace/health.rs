@@ -1,5 +1,5 @@
-use super::{asset_relative, file_relative, linked, Document, Workspace};
-use crate::{animation, audit, png_io, Error, Finding, Result, Snapshot};
+use super::{Document, Workspace, asset_relative, file_relative, linked};
+use crate::{Error, Finding, Result, Snapshot, animation, audit, png_io};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -395,9 +395,9 @@ impl HealthRun {
                     match peer {
                         Ok(Some((other, raw, opened))) => {
                             stats.checked += 1;
-                            if let Some(finding) =
-                                audit::health_duplicate(&snapshot, &bytes, &other, &raw, opened)
-                            {
+                            if let Some(finding) = audit::health_duplicate(
+                                &snapshot, &bytes, !new, &other, &raw, opened,
+                            ) {
                                 findings.push(finding);
                             }
                         }
@@ -570,7 +570,7 @@ fn peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{publish_new_png, PixelEdit, TimelineAction};
+    use crate::{PixelEdit, TimelineAction, publish_new_png};
 
     fn draft(value: u8) -> HealthDraft {
         HealthDraft {
@@ -601,14 +601,16 @@ mod tests {
             height: 2,
             rgba: vec![0; 15],
         };
-        assert!(HealthRun::start(
-            4,
-            HealthRequest::Changed {
-                draft: Some(invalid)
-            },
-            None
-        )
-        .is_err());
+        assert!(
+            HealthRun::start(
+                4,
+                HealthRequest::Changed {
+                    draft: Some(invalid)
+                },
+                None
+            )
+            .is_err()
+        );
         let escaped = HealthRequest::Selected {
             asset_id: "../outside.png".into(),
             expected_revision: 1,
@@ -709,6 +711,20 @@ mod tests {
         fs::write(root.join("broken.png"), b"corrupted").unwrap();
         let mut ws = Workspace::new(root).unwrap();
         let a = ws.open("a.png").unwrap();
+        assert_eq!(a.revision, 0);
+        let mut selected = HealthRun::start(
+            5,
+            HealthRequest::Selected {
+                asset_id: "a.png".into(),
+                expected_revision: a.revision,
+                frame: None,
+            },
+            Some(&ws),
+        )
+        .unwrap();
+        let selected = selected.step(Some(&ws)).item.unwrap();
+        assert_eq!(selected.findings[0].assets[0].revision, Some(0));
+        assert_eq!(selected.findings[0].assets[1].revision, None);
         let edited = ws
             .edit_timeline("a.png", a.revision, TimelineAction::Duplicate { step: 0 })
             .unwrap();
