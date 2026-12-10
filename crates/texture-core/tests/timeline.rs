@@ -177,6 +177,42 @@ fn sidecar_and_pixel_saves_never_clear_or_write_the_other_draft() {
 }
 
 #[test]
+fn saving_or_exporting_timing_keeps_unknown_high_precision_numbers() {
+    let integer = "18446744073709551617";
+    let fractional = "1.123456789012345678901234567890";
+    let metadata = format!(
+        r#"{{"animation":{{"frames":[0,1,2]}},"plugin":{{"units":{integer},"ratio":{fractional}}}}}"#,
+    );
+    let (dir, original, mut ws) = fixture(&metadata);
+    let id = "probe.png";
+    let before = ws.open(id).unwrap();
+    let draft = ws
+        .edit_timeline(
+            id,
+            before.revision,
+            Edit::Time {
+                step: 0,
+                ticks: Some(3),
+            },
+        )
+        .unwrap();
+    let copy = dir.path().join("copy.png");
+    ws.export_texture(id, draft.revision, &copy, None).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), original);
+    let candidate = fs::read_to_string(dir.path().join("copy.png.mcmeta")).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("probe.png.mcmeta")).unwrap(),
+        metadata
+    );
+    ws.save_timeline(id, draft.revision).unwrap();
+    let saved = fs::read_to_string(dir.path().join("probe.png.mcmeta")).unwrap();
+    assert_eq!(candidate, saved);
+    for value in [integer, fractional] {
+        assert!(saved.contains(value), "unknown field changed: {saved}");
+    }
+}
+
+#[test]
 fn timing_only_draft_stays_cached_and_external_changes_do_not_write() {
     let (dir, original, mut ws) = fixture(r#"{"animation":{"frames":[0]}}"#);
     let id = "probe.png";
