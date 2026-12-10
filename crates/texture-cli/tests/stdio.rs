@@ -212,6 +212,12 @@ fn handshake_list_and_preview_with_no_disk_side_effects() {
             "propose_edit"
         ]
     );
+    let capabilities = client.tool("list_assets",json!({}));
+    let data = &capabilities["structuredContent"];
+    assert!(data["sessionId"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(data["capabilities"]["commitMode"], "explicit_target");
+    assert_eq!(data["diskSaveEnabled"],false);
+    assert_eq!(data["capabilities"]["maxEditPixels"],4096);
     let id = client.asset();
     let animation = client.tool(
         "inspect_asset",
@@ -667,7 +673,7 @@ mod desktop_link {
             Method::List => json!({
                 "data": {
                     "assets":[{"assetId":ASSET,"sizeBytes":100}],"nextOffset":null,
-                    "mode":"desktop","diskSaveEnabled":false
+                    "mode":"desktop","diskSaveEnabled":false,"sessionId":"public-session-fixture"
                 }
             }),
             Method::Inspect if request.params["view"] == "palette" => {
@@ -690,6 +696,7 @@ mod desktop_link {
                     "invalid-image" => json!({"data": data, "images": ["A".repeat(65_537)]}),
                     "private" => json!({"data": {"assetId": "D:\\test-private\\fixture.png"}}),
                     "leaked-token" => json!({"data": {"proposalId": format!("p_{session}_1")}}),
+                    "leaked-field" => json!({"data": {"workspaceSession": "public-looking"}}),
                     "leaked-key" => json!({"data": {"details": key}}),
                     _ => json!({"data":data,"images":[PNG]}),
                 }
@@ -757,6 +764,9 @@ mod desktop_link {
             .unwrap();
         assert_eq!(commit["annotations"]["readOnlyHint"], true);
         assert_eq!(commit["annotations"]["destructiveHint"], false);
+        let public_receipt = client.tool("list_assets", json!({}));
+        assert_eq!(public_receipt["structuredContent"]["sessionId"], "public-session-fixture");
+        assert!(!public_receipt.to_string().contains("fixture_first"));
         let id = client.asset();
         assert_eq!(id, ASSET);
         let project = client.tool("inspect_asset", json!({
@@ -791,7 +801,7 @@ mod desktop_link {
             "INVALID_DESKTOP_RESPONSE",
         );
 
-        for asset in ["leaked-token", "leaked-key"] {
+        for asset in ["leaked-token", "leaked-key", "leaked-field"] {
             let result = client.tool("inspect_asset", json!({"assetId":asset}));
             error(&result, "INVALID_DESKTOP_RESPONSE");
             assert!(!result.to_string().contains("fixture_first"));

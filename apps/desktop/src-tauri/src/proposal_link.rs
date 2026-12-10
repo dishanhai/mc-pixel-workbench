@@ -52,6 +52,7 @@ struct ChangedPixel {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Evidence {
+    source_frames: Vec<u32>,
     changed_pixels: usize,
     visible_changed_pixels: usize,
     bounds: Rect,
@@ -63,6 +64,9 @@ struct Evidence {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Proposal {
+    session_id: String,
+    applied_revision: Option<u64>,
+    source_save_revision: Option<u64>,
     proposal_id: String,
     asset_id: String,
     base_revision: u64,
@@ -77,6 +81,7 @@ pub(crate) struct Proposal {
 pub(crate) struct Inbox {
     key: String,
     epoch: String,
+    public_session_id: String,
     seen_cli: bool,
     project_palette_path: Option<PathBuf>,
     entries: Vec<Proposal>,
@@ -276,9 +281,11 @@ impl Inbox {
             .unwrap_or_default()
             .as_nanos();
         let id = SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        use std::hash::{BuildHasher, RandomState};
         Self {
             key,
             epoch: format!("{:x}_{now:x}_{id:x}", std::process::id()),
+            public_session_id: format!("session_{:016x}", RandomState::new().hash_one(id)),
             seen_cli: false,
             project_palette_path: None,
             entries: Vec::new(),
@@ -457,14 +464,23 @@ impl Inbox {
             .iter_mut()
             .filter(|p| p.asset_id == doc.asset_id)
         {
+            if saved
+                && !doc.dirty
+                && proposal.applied_revision.is_some()
+                && proposal.source_save_revision.is_none()
+            {
+                // First explicit source PNG save after application, never export or sidecar save.
+                proposal.source_save_revision = Some(doc.revision);
+            }
             if proposal.state == Status::Proposal && proposal.base_revision != doc.revision {
                 proposal.state = Status::Stale;
                 proposal.revision = Some(doc.revision);
             } else if proposal.state == Status::Draft {
-                if !proposal
-                    .edits
-                    .iter()
-                    .all(|edit| pixel(doc, edit.x, edit.y) == Some(edit.rgba))
+                if proposal.applied_revision != Some(doc.revision)
+                    || !proposal
+                        .edits
+                        .iter()
+                        .all(|edit| pixel(doc, edit.x, edit.y) == Some(edit.rgba))
                 {
                     proposal.state = Status::Stale;
                     proposal.revision = Some(doc.revision);
@@ -503,6 +519,7 @@ impl Inbox {
         }
         let snapshot = result.map_err(core_error)?;
         if let Some(proposal) = self.entries.iter_mut().find(|p| p.proposal_id == id) {
+            proposal.applied_revision = Some(snapshot.revision);
             proposal.state = Status::Draft;
             proposal.revision = Some(snapshot.revision);
         }
@@ -550,7 +567,7 @@ impl Inbox {
                     .collect();
                 let (assets, next_offset) = page(assets, args.offset, args.limit, 100)?;
                 Ok(data(
-                    json!({"assets": assets, "nextOffset": next_offset, "mode": "desktop", "diskSaveEnabled": false}),
+                    json!({"assets": assets, "nextOffset": next_offset, "mode": "desktop", "diskSaveEnabled": false, "sessionId": self.public_session_id, "capabilities":{"commitMode":"status_only","maxEditPixels":MAX_EDITS,"previewEdgePx":IMAGE_EDGE,"diffSampleLimit":MAX_EVIDENCE,"auditScope":"asset_or_proposal"}}),
                 ))
             }
             Method::Inspect => self.inspect(workspace, decode(request.params)?),
@@ -635,6 +652,9 @@ impl Inbox {
             .unwrap_or_default()
             .as_nanos();
         let proposal = Proposal {
+            session_id: self.public_session_id.clone(),
+            applied_revision: None,
+            source_save_revision: None,
             proposal_id: format!("p_{now:x}_{counter:x}"),
             asset_id: source.asset_id,
             base_revision: source.revision,
@@ -676,6 +696,7 @@ impl Inbox {
             .transpose()?;
         let viewed = candidate.as_ref().unwrap_or(&source);
         let mut info = metadata(viewed);
+        info["sessionId"] = json!(self.public_session_id);
         info["proposalId"] = json!(args.proposal_id);
         let mut images = Vec::new();
         match args.view.unwrap_or(View::Summary) {
@@ -818,10 +839,14 @@ fn difference(
             "These pixels already match the current draft.",
         ));
     }
+    let mut frames = std::collections::BTreeSet::new();
     let mut evidence = Vec::new();
     let mut visible = 0;
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (source.width, source.height, 0, 0);
     for edit in edits.iter() {
+        frames.insert(source.animation.as_ref().map_or(0, |a| {
+            (edit.y / a.frame_height) * (source.width / a.frame_width) + edit.x / a.frame_width
+        }));
         let before = pixel(source, edit.x, edit.y)
             .ok_or_else(|| LinkError::new("INVALID_EDITS", "Pixel is outside the source sheet."))?;
         let after = edit.rgba;
@@ -842,6 +867,7 @@ fn difference(
         max_y = max_y.max(edit.y);
     }
     Ok(Evidence {
+        source_frames: frames.into_iter().collect(),
         changed_pixels: edits.len(),
         visible_changed_pixels: visible,
         bounds: Rect {
@@ -1015,6 +1041,51 @@ mod tests {
         inbox.observe(&persisted, true);
         assert_eq!(inbox.entry(&id).unwrap().state, Status::Saved);
         assert_ne!(fs::read(root.path().join(ASSET)).unwrap(), PNG);
+    }
+
+    #[test]
+    fn source_saves_after_later_edits_are_not_exact_proposal_saves() {
+        let (root, mut ws) = workspace();
+        // 16x48 sheet: source F0 is unplayed, F1 appears twice.
+        fs::write(
+            root.path().join(format!("{ASSET}.mcmeta")),
+            r#"{"animation":{"width":16,"height":16,"frames":[1,1]}}"#,
+        )
+        .unwrap();
+        let mut inbox = Inbox::new("receipt".into());
+        let mut edits: Vec<_> = (0..16)
+            .map(|x| json!({"x":x,"y":0,"rgba":[3,2,1,170]}))
+            .collect();
+        edits.push(json!({"x":0,"y":16,"rgba":[3,2,1,170]}));
+        let id = propose(
+            &mut inbox,
+            &mut ws,
+            json!({"assetId":ASSET,"baseRevision":0,"edits":edits}),
+        );
+        let staged = inbox.entry(&id).unwrap();
+        assert_eq!(staged.session_id, inbox.public_session_id);
+        assert_eq!(staged.diff.source_frames, vec![0, 1]);
+        assert!(staged.diff.pixels_truncated);
+        let b = inbox.apply(&mut ws, &id, ASSET, 0).unwrap();
+        let c = ws
+            .edit(
+                ASSET,
+                b.revision,
+                &[PixelEdit {
+                    x: 0,
+                    y: 0,
+                    rgba: [5, 4, 3, 2],
+                }],
+            )
+            .unwrap();
+        inbox.observe(&c, false);
+        let persisted = ws.save(ASSET, c.revision).unwrap();
+        inbox.observe(&persisted, true);
+        let p = inbox.entry(&id).unwrap();
+        assert_eq!(p.applied_revision, Some(b.revision));
+        assert_eq!(p.source_save_revision, Some(c.revision));
+        assert_eq!(p.state, Status::Stale);
+        assert!(!p.saved);
     }
 
     #[test]

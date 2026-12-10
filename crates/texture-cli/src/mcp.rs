@@ -257,7 +257,7 @@ impl State {
         assets.retain(|asset| asset.asset_id.to_ascii_lowercase().contains(&query));
         let (assets, next_offset) = page(assets, args.offset, args.limit, 100)?;
         data(
-            json!({"assets": assets, "nextOffset": next_offset, "mode": "exclusive_headless", "diskSaveEnabled": self.allow_save}),
+            json!({"assets": assets, "nextOffset": next_offset, "mode": "exclusive_headless", "diskSaveEnabled": self.allow_save, "sessionId":self.session,"capabilities":{"commitMode":"explicit_target","maxEditPixels":MAX_EDITS,"previewEdgePx":preview::IMAGE_EDGE,"diffSampleLimit":preview::MAX_PIXELS_IN_EVIDENCE,"auditScope":"workspace_or_asset_or_proposal"}}),
         )
     }
 
@@ -499,7 +499,7 @@ impl State {
             },
         );
         data(json!({
-            "proposalId": id, "assetId": args.asset_id, "baseRevision": args.base_revision,
+            "sessionId": self.session, "proposalId": id, "assetId": args.asset_id, "baseRevision": args.base_revision,
             "diff": diff.json, "state": "proposal", "saved": false,
         }))
     }
@@ -586,7 +586,7 @@ impl State {
             }
         };
         data(json!({
-            "assetId": asset, "proposalId": args.proposal_id, "revision": after.revision, "dirty": after.dirty,
+            "sessionId": self.session, "baseRevision":base_revision, "assetId": asset, "proposalId": args.proposal_id, "revision": after.revision, "dirty": after.dirty,
             "state": match args.target { Target::Draft => "draft", Target::Disk => "saved", Target::Undo => "undone" },
             "saved": matches!(args.target, Target::Disk),
         }))
@@ -743,6 +743,8 @@ impl TextureMcp {
                             | (Target::Undo, Some("saved"))
                     );
                     let message = match state {
+                        Some("stale") if result["sourceSaveRevision"].is_u64() && result["appliedRevision"].is_u64() =>
+                            "A later source revision was saved after this proposal was applied. This does not confirm the proposal was saved intact; inspect the current texture.",
                         Some("stale") => "This proposal is stale. Inspect the current revision and create a new proposal; no action was taken.",
                         Some("rejected") => "The user rejected this proposal in the Workbench; no action was taken.",
                         Some("saved") => "The Workbench recorded a save at the reported revision. This status request did not write files; inspect the current texture before assuming it still matches.",

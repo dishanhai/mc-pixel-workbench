@@ -8,7 +8,7 @@ use texture_core::{Rect, Snapshot, png_region};
 use crate::mcp::{ToolError, ToolResult};
 
 pub(crate) const IMAGE_EDGE: u32 = 96;
-const MAX_PIXELS_IN_EVIDENCE: usize = 16;
+pub(crate) const MAX_PIXELS_IN_EVIDENCE: usize = 16;
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

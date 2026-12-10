@@ -6,12 +6,14 @@ import { mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
+import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
 const dir=await mkdtemp(join(tmpdir(),"pixel-v31-native-"));
 const file=join(dir,"precise.png");
 const reserve=createServer();reserve.listen(0,"127.0.0.1");await once(reserve,"listening");const port=reserve.address().port;await new Promise(r=>reserve.close(r));
 const app=spawn(resolve("apps/desktop/src-tauri/target/debug/mc-pixel-workbench-desktop.exe"),[],{windowsHide:true,stdio:"ignore",env:{...process.env,WEBVIEW2_USER_DATA_FOLDER:join(dir,"profile"),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-port="+port}});
 let ws;
+let cli;
 async function wait(check,t=8000){const end=Date.now()+t;while(Date.now()<end){try{const v=await check();if(v)return v;}catch{} await new Promise(r=>setTimeout(r,55));} throw Error("timeout "+check);}
 try{
  const tab=await wait(async()=> (await (await fetch("http://127.0.0.1:"+port+"/json/list")).json()).find(t=>t.type==="page"),15000);
@@ -135,5 +137,73 @@ try{
   console.log(JSON.stringify({status:"PASS",phase:"3.2 native transfer",dir,external,checks:[
     "two native import pickers","paired byte-exact import","export unsaved timing","preserve unknown fields","source files and draft untouched","single source frame no sidecar"]}));
  }
+ if (process.argv.includes("--mcp")) {
+  assert.ok(await click("MCP"));
+  await wait(()=>click("开启本机联动")).catch(async error=>{
+   console.log(await read('document.querySelector(".mcp-dock")?.innerText??document.querySelector("main")?.innerText'));
+   throw error;
+  });
+  await wait(()=>read('document.querySelector(".mcp-state")?.textContent.includes("等待")'));
+  cli=spawn(resolve("target/debug/mc-pixel.exe"),["mcp","--desktop",dir],{windowsHide:true,stdio:["pipe","pipe","inherit"]});
+  const lines=createInterface({input:cli.stdout})[Symbol.asyncIterator]();
+  let rpcId=0;
+  async function rpc(method,params) {
+   const id=++rpcId;
+   cli.stdin.write(JSON.stringify({jsonrpc:"2.0",id,method,params})+"\n");
+   let timer;
+   const response=await Promise.race([lines.next(),new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(Error("MCP timed out: "+method)),10000);
+   })]).finally(()=>clearTimeout(timer));
+   assert.equal(response.done,false,"MCP closed without reply");
+   const msg=JSON.parse(response.value);
+   assert.equal(msg.id,id);
+   assert.ok(!msg.error,JSON.stringify(msg.error));
+   return msg.result;
+  }
+  await rpc("initialize",{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"native-receipts",version:"1"}});
+  cli.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/initialized"})+"\n");
+  assert.deepEqual((await rpc("tools/list",{})).tools.map(tool=>tool.name).sort(),["audit_assets","commit_edit","inspect_asset","list_assets","propose_edit"]);
+  async function tool(name,args) {
+   const r=await rpc("tools/call",{name,arguments:args});
+   assert.ok(!r.isError,JSON.stringify(r));
+   return r.structuredContent ?? JSON.parse(r.content.find(c=>c.type==="text").text);
+  }
+  const assetId="precise.png";
+  const listing=await tool("list_assets",{});
+  assert.equal(listing.capabilities.commitMode,"status_only");
+  assert.equal(listing.diskSaveEnabled,false);
+  const current=await tool("inspect_asset",{assetId});
+  const edit=await tool("propose_edit",{assetId,baseRevision:current.revision,edits:[{x:3,y:1,rgba:[4,27,88,128]}]});
+  const receipt=()=>tool("commit_edit",{proposalId:edit.proposalId});
+  const proposed=await receipt();
+  assert.equal(proposed.state,"proposal");
+  assert.deepEqual(proposed.diff.sourceFrames,[0]);
+  assert.deepEqual(await readFile(file),bytes);
+  await wait(()=>read('Boolean(document.querySelector(".mcp-item:not(:disabled)"))'));
+  await read('document.querySelector(".mcp-item").click()');
+  await wait(()=>read('Boolean(document.querySelector(".mcp-detail"))'));
+  await click("打开对应材质");
+  await wait(()=>read('[...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="采纳到草稿"&&!b.disabled)'));
+  assert.ok(await click("采纳到草稿"));
+  await wait(()=>read('document.querySelector(".mcp-item").textContent.includes("已采纳")'));
+  const draftReceipt=await receipt();
+  assert.equal(draftReceipt.state,"draft");
+  assert.deepEqual(await readFile(file),bytes);
+  assert.ok(await click("保存"));
+  await wait(()=>read('document.querySelector("footer").textContent.includes("已保存到磁盘")'));
+  const saved=await receipt();
+  assert.ok(listing.sessionId);
+  assert.equal(proposed.sessionId,listing.sessionId);
+  assert.equal(draftReceipt.sessionId,listing.sessionId);
+  assert.equal(saved.sessionId,listing.sessionId);
+  assert.equal(proposed.appliedRevision,null);
+  assert.equal(draftReceipt.sourceSaveRevision,null);
+  assert.equal(draftReceipt.saved,false);
+  assert.equal(saved.sourceSaveRevision,draftReceipt.appliedRevision);
+  assert.equal(saved.saved,true);
+  assert.notDeepEqual(await readFile(file),bytes);
+  assert.equal((await tool("inspect_asset",{assetId})).assetId,assetId);
+  console.log(JSON.stringify({status:"PASS",phase:"3.3 native MCP",proposed,draftReceipt,saved}));
+ }
  console.log(JSON.stringify({status:"PASS",dir,checks:["native save picker","new 16x16 draft","alpha 128 pencil","selection preview/apply","undo/redo","PNG reopened exact","no sidecar"]}));
-}finally{ws?.close();app.kill();}
+}finally{cli?.kill();ws?.close();app.kill();}
