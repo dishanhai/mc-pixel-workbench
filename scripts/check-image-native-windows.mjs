@@ -85,7 +85,7 @@ try{
  assert.deepEqual(reread.rgba.slice(0,16),[0,0,0,0,0,0,0,0,242,201,130,128,0,0,0,0]);
  assert.equal(reread.animation,null);
  await assert.rejects(readFile(file+".mcmeta"),{code:"ENOENT"});
- if (process.argv.includes("--transfer")) {
+ if (process.argv.includes("--transfer") || process.argv.includes("--health")) {
   const external=await mkdtemp(join(tmpdir(),"pixel-v32-external-"));
   const original=join(external,"animated.png"), imported=join(dir,"imported.png");
   const output=join(external,"exported.png"), frame=join(external,"frame.png");
@@ -107,6 +107,29 @@ try{
   assert.ok(await click("设定 tick"));
   await wait(()=>read('Boolean(document.querySelector(".timeline-draft"))'));
 
+  let healthCandidateBytes;
+  if (process.argv.includes("--health")) {
+   await writeFile(join(dir,"damaged.png"),Buffer.from("not a PNG"));
+   assert.ok(await click("导入 / 导出"));
+   await wait(()=>read('document.querySelector("#transfer-title")?.parentElement.open'));
+   assert.ok(await click("导出前体检"));
+   await wait(()=>click("开始体检"));
+   const report=await wait(()=>read('(()=>{const d=document.querySelector(".health-dialog[open]");if(!d)return null;return d.querySelector(".health-progress")?.textContent.includes("检查结束")?d.innerText:null;})()'));
+   assert.match(report,/已检查\s+1/);
+   assert.match(report,/导出前/);
+   assert.match(report,/同目录样本[^\n]*无法读取\s+[1-9]\d*/);
+   const receipt=report.match(/导出候选：PNG\s+(\d+)\s+B\s*·\s*\.mcmeta\s+(\d+)\s+B/);
+   assert.ok(receipt,report);
+   healthCandidateBytes=receipt.slice(1).map(Number);
+   assert.deepEqual(await readFile(imported),png);
+   assert.equal(await readFile(imported+".mcmeta","utf8"),metadata);
+   await assert.rejects(readFile(output),{code:"ENOENT"});
+   await writeFile(join(dir,"health-pre-export.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+   await wait(()=>click("关闭体检"));
+   if(await read('document.querySelector("#transfer-title")?.parentElement.open')) await click("关闭");
+   console.log(JSON.stringify({status:"PASS",phase:"3.5 pre-export health",report}));
+  }
+
   assert.ok(await click("导入 / 导出"));
   await wait(()=>read('document.querySelector("#transfer-title")?.parentElement.open'));
   await send("Emulation.setDeviceMetricsOverride",{width:704,height:544,deviceScaleFactor:1,mobile:false});
@@ -122,6 +145,7 @@ try{
   const exported=JSON.parse(await readFile(output+".mcmeta","utf8"));
   assert.deepEqual(exported.animation.frames,[0,1,{index:0,time:11,tag:"keep"}]);
   assert.deepEqual(exported.fixture_note,{keep:true});
+  if (healthCandidateBytes) assert.deepEqual([(await readFile(output)).length,(await readFile(output+".mcmeta")).length],healthCandidateBytes);
   assert.equal(await readFile(imported+".mcmeta","utf8"),metadata);
   assert.equal(await readFile(original+".mcmeta","utf8"),metadata);
   assert.ok(await read('Boolean(document.querySelector(".timeline-draft"))'));

@@ -18,6 +18,7 @@ use texture_core::{
     import_texture_files, publish_new_png, summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
     PaletteScope, PaletteSnapshot, PaletteStore, PaletteSummary, PixelEdit, Snapshot,
     TimelineAction, Workspace, ConnectedPattern, ConnectedPreview,
+    HealthAction, HealthDraft, HealthReceipt, HealthRequest, HealthRun,
 };
 use texture_link::{workspace_key, DesktopServer, LinkError, Method, Request};
 
@@ -25,6 +26,49 @@ use proposal_link::{Inbox, Proposal};
 
 const INBOX_EVENT: &str = "mcp-inbox-changed";
 const PALETTE_PAGE_SIZE: usize = 64;
+
+fn health_session(session: Option<&Session>, session_id: u64) -> Cmd<Option<&Workspace>> {
+    match session {
+        Some(session) => {
+            require_session(session, session_id)?;
+            Ok(Some(&session.workspace))
+        }
+        None if session_id == 0 => Ok(None),
+        None => Err(Failure::new("STALE_SESSION", "The workspace was closed.")),
+    }
+}
+
+#[tauri::command]
+async fn health_start(state: State<'_, Store>, session_id: u64, request: HealthRequest) -> Cmd<HealthReceipt> {
+    let mut state = state_lock(&state)?;
+    let workspace = health_session(state.session.as_ref(), session_id)?;
+    let id = NEXT_HEALTH_ID.fetch_add(1, Ordering::Relaxed);
+    let run = HealthRun::start(id, request, workspace)?;
+    let receipt = run.receipt();
+    state.health = Some((id, run));
+    Ok(receipt)
+}
+
+fn with_health<T>(state: &Store, session_id: u64, run_id: u64,
+    run: impl FnOnce(&mut HealthRun, Option<&Workspace>) -> Cmd<T>) -> Cmd<T> {
+    let mut state = state_lock(state)?;
+    let Desktop { session, health, .. } = &mut *state;
+    let workspace = health_session(session.as_ref(), session_id)?;
+    let (_, active) = health.as_mut().filter(|(id, _)| *id == run_id)
+        .ok_or_else(|| Failure::new("STALE_HEALTH_RUN", "The material health run was replaced or closed."))?;
+    run(active, workspace)
+}
+
+#[tauri::command]
+async fn health_step(state: State<'_, Store>, session_id: u64, run_id: u64) -> Cmd<HealthReceipt> {
+    with_health(&state, session_id, run_id, |active, ws| Ok(active.step(ws)))
+}
+
+#[tauri::command]
+async fn health_control(state: State<'_, Store>, session_id: u64, run_id: u64,
+    action: HealthAction, draft: Option<HealthDraft>, expected_revision: Option<u64>) -> Cmd<HealthReceipt> {
+    with_health(&state, session_id, run_id, |active, ws| Ok(active.control(ws, action, draft, expected_revision)?))
+}
 
 #[tauri::command]
 async fn connected_preview(
@@ -37,6 +81,7 @@ async fn connected_preview(
     })
 }
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_HEALTH_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize)]
 struct Failure {
@@ -76,6 +121,7 @@ struct Session {
 #[derive(Default)]
 struct Desktop {
     session: Option<Session>,
+    health: Option<(u64, HealthRun)>,
     listening: bool,
     link_error: Option<String>,
 }
@@ -218,6 +264,7 @@ async fn pick_workspace(app: AppHandle, state: State<'_, Store>) -> Cmd<Option<P
     let candidate = session(root, true)?;
     let result = project(&candidate)?;
     state.session = Some(candidate);
+    state.health = None;
     state.link_error = None;
     drop(state);
     notify(&app);
@@ -279,6 +326,7 @@ fn open_picked_texture(app: &AppHandle, state: &Store, path: PathBuf) -> Cmd<Ope
         snapshot,
     };
     state.session = Some(candidate);
+    state.health = None;
     state.link_error = None;
     drop(state);
     notify(&app);
@@ -369,6 +417,7 @@ async fn close_workspace(app: AppHandle, state: State<'_, Store>) -> Cmd<()> {
     {
         let mut guard = state_lock(&state)?;
         guard.session = None;
+        guard.health = None;
         guard.link_error = None;
     }
     notify(&app);
@@ -845,6 +894,9 @@ fn main() {
             update_project_palette,
             mcp_state,
             connected_preview,
+            health_start,
+            health_step,
+            health_control,
             set_mcp_enabled,
             mcp_proposal,
             apply_mcp_proposal,

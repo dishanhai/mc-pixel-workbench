@@ -30,6 +30,10 @@ pub fn audit_snapshot(sheet: &Snapshot) -> Vec<Finding> {
 }
 
 fn inspect(sheet: &Snapshot, opened: bool) -> Vec<Finding> {
+    inspect_frame(sheet, opened, None)
+}
+
+pub(crate) fn inspect_frame(sheet: &Snapshot, opened: bool, frame: Option<u32>) -> Vec<Finding> {
     if let Some(error) = &sheet.animation_error {
         return vec![Finding {
             rule_id: "animation.invalid".into(),
@@ -58,7 +62,7 @@ fn inspect(sheet: &Snapshot, opened: bool) -> Vec<Finding> {
             severity: "notice".into(),
             certainty: "confirmed".into(),
             message: "Block/item frame size isn't a power of two. Check the intended texel density and mipmap settings; this isn't necessarily an error.".into(),
-            assets: vec![location(sheet, opened, Some(0), Rect { x: 0, y: 0, width: w, height: h })],
+            assets: vec![location(sheet, opened, Some(frame.unwrap_or(0)), Rect { x: frame.map_or(0, |i| i % (sheet.width / w) * w), y: frame.map_or(0, |i| i / (sheet.width / w) * h), width: w, height: h })],
             evidence: json!({"frameWidth": w, "frameHeight": h}),
         });
     }
@@ -76,7 +80,7 @@ fn inspect(sheet: &Snapshot, opened: bool) -> Vec<Finding> {
     }
     let cols = sheet.width / w;
     let rows = sheet.height / h;
-    for index in 0..cols * rows {
+    for index in frame.map_or(0..cols * rows, |i| i..i + 1) {
         let frame = Rect {
             x: (index % cols) * w,
             y: (index / cols) * h,
@@ -146,6 +150,34 @@ fn visible(pixel: &[u8]) -> [u8; 4] {
     } else {
         pixel.try_into().expect("one RGBA texel")
     }
+}
+
+pub(crate) fn health_duplicate(
+    sheet: &Snapshot, bytes: &[u8], other: &Snapshot, other_bytes: &[u8], other_opened: bool,
+) -> Option<Finding> {
+    if (sheet.width, sheet.height) != (other.width, other.height)
+        || !sheet.rgba.as_chunks::<4>().0.iter().zip(other.rgba.as_chunks::<4>().0)
+            .all(|(a,b)| visible(a) == visible(b))
+    {
+        return None;
+    }
+    let exact = (!bytes.is_empty() && !other_bytes.is_empty()).then(|| bytes == other_bytes);
+    let timing = if sheet.animation_error.is_some() || other.animation_error.is_some() {
+        None
+    } else {
+        Some(sheet.animation == other.animation)
+    };
+    Some(Finding {
+        rule_id: if exact == Some(true) { "duplicate.png_bytes" } else { "duplicate.visible_texels" }.into(),
+        severity: "notice".into(),
+        certainty: "confirmed".into(),
+        message: "Same visible texels. PNG bytes and known timing are independent; this does not establish equivalent metadata, usage, or safe replacement.".into(),
+        assets: vec![location(sheet, sheet.revision != 0, None, full(sheet)), location(other, other_opened, None, full(other))],
+        evidence: json!({
+            "samePngBytes": exact, "sameRGBA": sheet.rgba == other.rgba,
+            "sameKnownAnimationTiming": timing, "ignoredRgbWhereAlphaIsZero": true,
+        }),
+    })
 }
 
 fn fingerprint(sheet: &Snapshot) -> (u32, u32, u64) {

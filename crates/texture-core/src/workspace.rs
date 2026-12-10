@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{self, File, Metadata, OpenOptions, TryLockError},
     io::{self, Read, Write},
@@ -12,6 +13,8 @@ use crate::{
 use crate::timeline::{Timeline, TimelineAction};
 
 mod connected;
+mod health;
+pub use health::{HealthAction, HealthDraft, HealthReceipt, HealthRequest, HealthRun};
 pub use connected::{ConnectedPattern, ConnectedPreview};
 
 const LOCK_NAME: &str = ".mc-pixel-workspace.lock";
@@ -594,38 +597,10 @@ impl Workspace {
         let doc = &self.documents[&id];
         doc.check_revision(expected_revision)?;
         doc.check_disk(&self.root)?;
-        if let Some(frame) = frame {
-            let animation = doc.current.animation.as_ref().ok_or_else(no_timeline)?;
-            let (width, height) = (animation.frame_width, animation.frame_height);
-            let columns = doc.current.width / width;
-            let rows = doc.current.height / height;
-            if frame >= columns * rows {
-                return Err(Error::InvalidEdit("源帧超出图集范围。".into()));
-            }
-            if doc.current.source_bit_depth != 8 {
-                return Err(Error::ReadOnly("当前格式不能保真导出 RGBA8 源帧。".into()));
-            }
-            let crop = Rect { x: (frame % columns) * width, y: (frame / columns) * height, width, height };
-            publish_texture_files(target, &png_io::png_region(&doc.current, crop)?, None)?;
-            return Ok(false);
-        }
-        if let Some(error) = &doc.current.animation_error {
-            return Err(Error::InvalidEdit(format!("先修复动画配置再导出：{error}")));
-        }
-        let encoded;
-        let png = if doc.current.dirty {
-            let format = doc.format.as_ref().ok_or_else(|| Error::ReadOnly("PNG 格式不可写。".into()))?;
-            encoded = png_io::encode_saved(&doc.current, format)?;
-            &encoded
-        } else { &doc.initial_png };
-        let timing;
-        let metadata = if let Some(timeline) = doc.timeline.as_ref().filter(|t| t.dirty()) {
-            timing = timeline.save_bytes(doc.current.width, doc.current.height)?.0;
-            Some(timing.as_slice())
-        } else { doc.initial_metadata.as_deref() };
+        let candidate = doc.export_candidate(frame)?;
         doc.check_disk(&self.root)?;
-        publish_texture_files(target, png, metadata)?;
-        Ok(metadata.is_some())
+        publish_texture_files(target, &candidate.png, candidate.metadata.as_deref())?;
+        Ok(candidate.metadata.is_some())
     }
 
     pub fn audit(&mut self, asset_id: Option<&str>) -> Result<Vec<Finding>> {
@@ -819,7 +794,40 @@ fn reserve_revision(next: &mut u64) -> Result<u64> {
     Ok(revision)
 }
 
+struct ExportCandidate<'a> {
+    png: Cow<'a, [u8]>,
+    metadata: Option<Cow<'a, [u8]>>,
+}
+
 impl Document {
+    fn export_candidate(&self, frame: Option<u32>) -> Result<ExportCandidate<'_>> {
+        if let Some(frame) = frame {
+            let animation = self.current.animation.as_ref().ok_or_else(no_timeline)?;
+            let (width, height) = (animation.frame_width, animation.frame_height);
+            let columns = self.current.width / width;
+            let rows = self.current.height / height;
+            if frame >= columns * rows {
+                return Err(Error::InvalidEdit("源帧超出图集范围。".into()));
+            }
+            if self.current.source_bit_depth != 8 {
+                return Err(Error::ReadOnly("当前格式不能保真导出 RGBA8 源帧。".into()));
+            }
+            let crop = Rect { x: (frame % columns) * width, y: (frame / columns) * height, width, height };
+            return Ok(ExportCandidate { png: png_io::png_region(&self.current, crop)?.into(), metadata: None });
+        }
+        if let Some(error) = &self.current.animation_error {
+            return Err(Error::InvalidEdit(format!("先修复动画配置再导出：{error}")));
+        }
+        let png = if self.current.dirty {
+            let format = self.format.as_ref().ok_or_else(|| Error::ReadOnly("PNG is read-only.".into()))?;
+            Cow::Owned(png_io::encode_saved(&self.current, format)?)
+        } else { Cow::Borrowed(self.initial_png.as_slice()) };
+        let metadata = if let Some(timeline) = self.timeline.as_ref().filter(|t| t.dirty()) {
+            Some(Cow::Owned(timeline.save_bytes(self.current.width, self.current.height)?.0))
+        } else { self.initial_metadata.as_deref().map(Cow::Borrowed) };
+        Ok(ExportCandidate { png, metadata })
+    }
+
     fn load(root: &Path, id: String, revision: u64) -> Result<Self> {
         let relative = asset_relative(&id)?;
         let path = existing_file(root, &relative)?;

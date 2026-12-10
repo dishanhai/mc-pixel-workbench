@@ -2,13 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { api, native, normalizeFailure } from "./api.ts";
-import type { Diff, Failure, McpState, PixelEdit, Point, Project, ProposalDetail, RGBA, Snapshot, TimelineAction } from "./api.ts";
+import type { Diff, Failure, McpState, PixelEdit, Point, Project, ProposalDetail, Region, RGBA, Snapshot, TimelineAction } from "./api.ts";
 import { Icon, Mark } from "./icons.tsx";
 import { PixelCanvas, PreviewTile } from "./PixelCanvas.tsx";
 import type { Tool } from "./PixelCanvas.tsx";
 import { cssRgb, fitFrame } from "./pixels.ts";
 import { McpDock } from "./McpDock.tsx";
 import { ConnectedPane } from "./ConnectedPane.tsx";
+import { MaterialHealth } from "./MaterialHealth.tsx";
+import type { HealthAsset, HealthScope } from "./material-health.ts";
+import { healthRequest, locateHealthAsset, NEW_HEALTH_ASSET } from "./material-health.ts";
 import { candidatePreview, stepForEdit } from "./mcp-preview.ts";
 import { PalettePane } from "./PalettePane.tsx";
 import { TimelinePane } from "./TimelinePane.tsx";
@@ -51,6 +54,12 @@ export function App() {
   const newDialog = useRef<HTMLDialogElement>(null);
   const transferDialog = useRef<HTMLDialogElement>(null);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [healthScope, setHealthScope] = useState<HealthScope>("selected");
+  const [exportFrame, setExportFrame] = useState(-1);
+  const fromTransfer = useRef(false);
+  const draftGeneration = useRef(0);
+  const [healthFocus, setHealthFocus] = useState<{ assetId: string; revision: number; draftKey?: string; frame: number; bounds: Region | null } | null>(null);
   const [doc, setDoc] = useState<Snapshot | null>(null);
   const [baseline, setBaseline] = useState<Snapshot | null>(null);
   const [diff, setDiff] = useState<Diff | null>(null);
@@ -119,6 +128,7 @@ export function App() {
 
   function editSource(index: number) {
     if (working.current || live.current.stroke) return;
+    setHealthFocus(null);
     setSource(index);
     setPoint(null);
   }
@@ -137,6 +147,7 @@ export function App() {
   }
 
   function newTexture(next: Snapshot | null) {
+    setHealthFocus(null);
     setPreviewing(false);
     setDoc(next);
     setBaseline(next && (draftBaselines.current.get(next.assetId) ?? next));
@@ -263,6 +274,7 @@ export function App() {
     setNewSize({ w: "16", h: "16", filled: false });
   }
   function createImage(w: number, h: number, filled: boolean) {
+    draftGeneration.current++;
     setImageDraft(newImage(w, h, filled ? color : [0, 0, 0, 0]));
     setNewSize(null); setTool("pen"); setPlaying(false); setPreviewing(false); setPoint(null);
     setFailure(null); setStatus("新 PNG 草稿 · 未写入磁盘");
@@ -325,6 +337,62 @@ export function App() {
       }
       setStatus("已导入 " + result.name + (result.paired ? " + .mcmeta" : ""));
       if (result.open_error) setFailure({ code: "OPEN_IMPORTED", message: "文件已导入，但未能打开：" + result.open_error });
+    });
+  }
+  const healthDoc = project && doc && !imageDraft && !copy && !activePreview ? doc : null;
+  const localDraft = !copy && !activePreview ? imageDraft?.doc : undefined;
+  const healthRequests = {
+    selected: healthRequest("selected", healthDoc, source),
+    changed: !copy && !activePreview && (project || localDraft) ? healthRequest("changed", null, -1, localDraft
+      ? { width: localDraft.width, height: localDraft.height, rgba: localDraft.rgba } : undefined) : null,
+    "pre-export": healthRequest("pre-export", healthDoc && (exportFrame < 0 || healthDoc.animation) ? healthDoc : null, exportFrame),
+  };
+
+  function openHealth(frame?: number) {
+    if (working.current || live.current.stroke || !native || copy || activePreview) return;
+    fromTransfer.current = frame !== undefined;
+    if (fromTransfer.current) setTransferOpen(false);
+    setExportFrame(frame ?? -1);
+    setHealthScope(frame !== undefined && healthDoc ? "pre-export" : healthDoc ? "selected" : "changed");
+    setHealthOpen(true);
+  }
+
+  function closeHealth() {
+    setHealthOpen(false);
+    if (fromTransfer.current) setTransferOpen(true);
+    fromTransfer.current = false;
+  }
+
+  function canLocateHealth(location: HealthAsset) {
+    if (copy || activePreview) return false;
+    if (imageDraft) return location.assetId === NEW_HEALTH_ASSET;
+    if (location.assetId === doc?.assetId) return Boolean(locateHealthAsset(location, doc, false));
+    return location.revision !== null && Boolean(project);
+  }
+
+  function focusHealth(location: HealthAsset) {
+    setTransferOpen(false);
+    const focus = (next: Snapshot, unsaved: boolean) => {
+      const target = locateHealthAsset(location,next,unsaved);
+      if (!target) {
+        setStatus("材质版本或源帧已变，重新体检后再定位");
+        return;
+      }
+      setPlaying(false);
+      if (!unsaved) setSource(target.frame);
+      setPoint(null);
+      setHealthFocus({ assetId: next.assetId, revision: next.revision,
+        draftKey: unsaved ? draftGeneration.current + ":" + next.revision : undefined, ...target });
+      setStatus("已定位 " + (unsaved ? "未保存新图" : fileName(next.assetId))
+        + (target.frame >= 0 ? " · 源帧 F" + target.frame : ""));
+    };
+    if (imageDraft && location.assetId === NEW_HEALTH_ASSET) focus(imageDraft.doc,true);
+    else if (!imageDraft && doc?.assetId === location.assetId) focus(doc,false);
+    else if (!imageDraft && canLocateHealth(location)) void run("定位材质", async () => {
+      const next = await api.open(location.assetId);
+      if (!locateHealthAsset(location,next,false)) { setStatus("材质版本或源帧已变，重新体检后再定位"); return; }
+      newTexture(next);
+      focus(next,false);
     });
   }
   function exportPng(frame: number | null) {
@@ -506,7 +574,7 @@ export function App() {
     const key = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLElement && event.target.closest(".palette-pane,.animation-editor,.copy-edit")) return;
       const editable = event.target instanceof HTMLElement && event.target.closest("input,textarea,[contenteditable]");
-      if (event.isComposing || event.keyCode === 229 || confirm || newSize || transferOpen) return;
+      if (event.isComposing || event.keyCode === 229 || confirm || newSize || transferOpen || healthOpen) return;
       const value = event.key.toLowerCase();
       const command = event.ctrlKey || event.metaKey;
       if (command && value === "s") { event.preventDefault(); save(); }
@@ -606,6 +674,8 @@ export function App() {
             {(imageDraft || doc?.dirty || doc?.timeline?.dirty) && <span className="dirty-point" title="未保存"/>}
           </div>
           <div className="editor-actions">
+            <button className="btn compact health-entry" disabled={!native || Boolean(busy) || !healthRequests.changed}
+              onClick={() => openHealth()}>材质体检</button>
             <button className="icon-btn" aria-label="撤销" title="撤销 · Ctrl+Z" disabled={!visibleDoc?.canUndo || Boolean(busy) || activePreview || Boolean(copy)} onClick={undo}><Icon name="undo"/></button>
             <button className="icon-btn" aria-label="重做" title="重做 · Ctrl+Shift+Z" disabled={!visibleDoc?.canRedo || Boolean(busy) || activePreview || Boolean(copy)} onClick={redo}><Icon name="redo"/></button>
             {imageDraft ? <button className="btn compact" disabled={Boolean(busy)} onClick={() => setConfirm("discardNew")}>放弃新建</button>
@@ -659,6 +729,10 @@ export function App() {
           <PixelCanvas key={renderAssetId + (copy ? ":new-frame" : "")} doc={displayedDoc} region={region} tool={tool} color={color}
             changeBounds={activePreview && !imageDraft ? selectedProposal?.diff.bounds ?? null
               : !imageDraft && comparison && diff?.revision === doc?.revision ? diff?.bounds ?? null : null}
+            healthFocus={healthFocus?.assetId === displayedDoc.assetId && healthFocus.revision === displayedDoc.revision
+              && healthFocus.frame === (imageDraft ? -1 : selectedFrame)
+              && healthFocus.draftKey === (imageDraft ? draftGeneration.current + ":" + displayedDoc.revision : undefined)
+              && !activePreview && !copy ? healthFocus : null}
             selectionNote={!imageDraft ? selectionNote : undefined}
             onTransform={copy || activePreview || doc?.animationError && !imageDraft ? undefined
               : edits => imageDraft ? commitLocal(edits, "选区变换") : mutate("选区变换", current => api.edit(current, edits))}
@@ -742,6 +816,13 @@ export function App() {
       <span className="status-local"><Icon name="lock" size={13}/> 本地工作区</span>
     </footer>
 
+    <MaterialHealth key={project?.sessionId ?? "standalone:" + draftGeneration.current} sessionId={project?.sessionId ?? 0} open={healthOpen}
+      scope={healthScope} requests={healthRequests} draft={healthRequests.changed?.scope === "changed" ? healthRequests.changed.draft : undefined}
+      draftKey={localDraft ? draftGeneration.current + ":" + localDraft.revision : undefined}
+      selectedLabel={healthDoc ? fileName(healthDoc.assetId) + (source < 0 ? "" : " · 源帧 F" + source) : "无选中材质"}
+      exportLabel={healthDoc ? fileName(healthDoc.assetId) + (exportFrame < 0 ? " · 整份材质（含适用的 .mcmeta）" : " · 源帧 F" + exportFrame + "（不含 .mcmeta）") : "无选中材质"}
+      onScope={setHealthScope} onClose={closeHealth} onLocate={focusHealth} canLocate={canLocateHealth}/>
+
     <dialog ref={transferDialog} aria-labelledby="transfer-title" onCancel={() => setTransferOpen(false)}>
       <h2 id="transfer-title">导入 / 导出材质</h2>
       <section className="transfer-option"><div><strong>导入到工作区</strong>
@@ -751,13 +832,18 @@ export function App() {
       </section>
       <section className="transfer-option"><div><strong>导出 Minecraft 材质</strong>
         <p>{doc?.animationError ? "请先修复无效的动画配置。" : "包含当前像素和时序草稿，但不会保存或覆盖原件。"}</p></div>
-        <button className="btn primary" disabled={!doc || Boolean(doc.animationError)} onClick={() => exportPng(null)}>导出材质</button>
+        <div className="health-export-actions">
+          <button className="btn compact" disabled={!healthDoc} onClick={() => openHealth(-1)}>导出前体检</button>
+          <button className="btn primary" disabled={!doc || Boolean(doc.animationError)} onClick={() => exportPng(null)}>导出材质</button>
+        </div>
       </section>
       {animation && <section className="transfer-option"><div><strong>导出当前编辑源帧 F{source}</strong>
         <p>{doc?.sourceBitDepth !== 8 ? "源图不是 8 位通道，无法保真导出 RGBA8。"
           : "静态 RGBA8 PNG，不附带时序，不取播放指针。"}</p></div>
-        <button className="btn" disabled={source < 0 || doc?.sourceBitDepth !== 8}
-          onClick={() => exportPng(source)}>导出源帧</button>
+        <div className="health-export-actions">
+          <button className="btn compact" disabled={!healthDoc || source < 0} onClick={() => openHealth(source)}>源帧导出前体检</button>
+          <button className="btn" disabled={source < 0 || doc?.sourceBitDepth !== 8} onClick={() => exportPng(source)}>导出源帧</button>
+        </div>
       </section>}
       <div className="dialog-actions"><button className="btn" onClick={() => setTransferOpen(false)}>关闭</button></div>
     </dialog>

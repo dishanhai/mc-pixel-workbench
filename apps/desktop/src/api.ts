@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { Connected, Pattern } from "./connected.ts";
+import type { HealthDraft, HealthProgress, HealthRequest, HealthStart } from "./material-health.ts";
 
 export type RGBA = [number, number, number, number];
 export type Point = { x: number; y: number };
@@ -114,6 +115,12 @@ const args = ({ assetId, revision }: Snapshot) => ({ assetId, expectedRevision: 
 export const api = {
   connectedPreview: (sessionId:number, assetId:string, expectedRevision:number, pattern:Pattern) =>
     invoke<Connected>("connected_preview",{sessionId,assetId,expectedRevision,pattern}),
+  healthStart: (sessionId: number, request: HealthRequest) =>
+    invoke<HealthStart>("health_start", { sessionId, request }),
+  healthStep: (sessionId: number, runId: number) =>
+    invoke<HealthProgress>("health_step", { sessionId, runId }),
+  healthControl: (sessionId: number, runId: number, action: "pause" | "resume" | "cancel", draft?: HealthDraft, expectedRevision?: number) =>
+    invoke<HealthProgress>("health_control", { sessionId, runId, action, draft, expectedRevision }),
   pickWorkspace: () => invoke<Project | null>("pick_workspace"),
   pickTexture: () => invoke<{ project: Project; snapshot: Snapshot } | null>("pick_texture"),
   closeWorkspace: () => invoke<void>("close_workspace"),

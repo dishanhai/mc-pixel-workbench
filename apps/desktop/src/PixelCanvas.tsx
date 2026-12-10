@@ -42,9 +42,10 @@ export function PreviewTile({ doc, region, size = 82, label }: {
 }
 
 const zero = { x: 0, y: 0 };
-export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, selectionNote, onTransform, onCommit, onSample, onPoint, onStroke }: {
+export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, healthFocus, selectionNote, onTransform, onCommit, onSample, onPoint, onStroke }: {
   doc: Snapshot; region: Region; tool: Tool; color: RGBA; busy: boolean;
   changeBounds: Region | null;
+  healthFocus?: { bounds: Region | null } | null;
   selectionNote?: string;
   onTransform?: (edits: PixelEdit[]) => Promise<boolean>;
   onCommit: (edits: PixelEdit[]) => Promise<boolean>;
@@ -84,6 +85,17 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, sele
     setTurn("none");
   }
   useLayoutEffect(() => { setSelection(null); }, [region.x, region.y, region.width, region.height]);
+  useLayoutEffect(() => {
+    if (!healthFocus) return;
+    const { bounds } = healthFocus;
+    const fit = place(view, region, null, zero);
+    setZoom(null);
+    setPan(bounds ? {
+      x: fit.scale * (region.width / 2 - (bounds.x - region.x + bounds.width / 2)),
+      y: fit.scale * (region.height / 2 - (bounds.y - region.y + bounds.height / 2)),
+    } : zero);
+    setSelection(null);
+  }, [healthFocus, region, view]);
 
   useLayoutEffect(() => {
     const el = stage.current;
@@ -187,6 +199,17 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, sele
         ctx.strokeRect(x + (changed.x - region.x) * scale, y + (changed.y - region.y) * scale,
           changed.width * scale, changed.height * scale);
         ctx.setLineDash([]);
+      }
+      const evidence = healthFocus?.bounds && intersect(healthFocus.bounds,region);
+      if (evidence) {
+        const cx = x + (evidence.x - region.x) * scale, cy = y + (evidence.y - region.y) * scale;
+        const ew = evidence.width * scale, eh = evidence.height * scale;
+        ctx.strokeStyle = "#17201c";
+        ctx.lineWidth = 4 * view.dpr;
+        ctx.strokeRect(cx,cy,ew,eh);
+        ctx.strokeStyle = "#f4ce86";
+        ctx.lineWidth = 2 * view.dpr;
+        ctx.strokeRect(cx,cy,ew,eh);
       }
       if (selecting && selection) {
         const outline = (r: Region, color: string) => {
