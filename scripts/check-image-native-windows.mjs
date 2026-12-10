@@ -161,7 +161,7 @@ try{
   console.log(JSON.stringify({status:"PASS",phase:"3.2 native transfer",dir,external,checks:[
     "two native import pickers","paired byte-exact import","export unsaved timing","preserve unknown fields","source files and draft untouched","single source frame no sidecar"]}));
  }
- if (process.argv.includes("--mcp")) {
+ if (process.argv.includes("--mcp") || process.argv.includes("--mcp-frames")) {
   assert.ok(await click("MCP"));
   await wait(()=>click("开启本机联动")).catch(async error=>{
    console.log(await read('document.querySelector(".mcp-dock")?.innerText??document.querySelector("main")?.innerText'));
@@ -228,6 +228,37 @@ try{
   assert.notDeepEqual(await readFile(file),bytes);
   assert.equal((await tool("inspect_asset",{assetId})).assetId,assetId);
   console.log(JSON.stringify({status:"PASS",phase:"3.3 native MCP",proposed,draftReceipt,saved}));
+  if (process.argv.includes("--mcp-frames")) {
+   const multi="multi-columns.png", multiPath=join(dir,multi);
+   const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAYAAADkOT91AAAAAXNSR0IArs4c6QAAAHFJREFUeAEBZgCZ/wCqAAD/qgAA/wAAqv8AAKr/AKoAAP+qAAD/AACq/wAAqv8AqgAA/6oAAP8AAKr/AACq/wAQIDCAcGBQAACqAP8AqgD/AERVZv+qu8x/AKoA/wCqAP8AAAAAAHMp5f8AqgD/AKoA/7NjJxHwLGdpAAAAAElFTkSuQmCC","base64");
+   const timings=JSON.stringify({animation:{width:2,height:3,frametime:2,frames:[3,0,{index:3,time:7}],interpolate:true},fixture_note:{preserveMe:true}});
+   await writeFile(multiPath,png);
+   await writeFile(multiPath+".mcmeta",timings);
+   const scan=await tool("inspect_asset",{assetId:multi,view:"animation"});
+   assert.ok(scan.animation);
+   const activity=()=>read('document.querySelector("details.mcp-activity > summary")?.textContent');
+   await wait(async()=>(await activity())?.includes("读取材质"));
+   await tool("audit_assets",{assetId:multi});
+   await wait(async()=>(await activity())?.includes("审计材质"));
+   const cross=await tool("propose_edit",{assetId:multi,baseRevision:scan.revision,edits:[{x:0,y:3,rgba:[17,34,51,128]},{x:2,y:3,rgba:[5,6,7,255]}]});
+   assert.deepEqual(cross.diff.sourceFrames,[2,3]);
+   await wait(async()=>(await activity())?.includes("提交候选"));
+   assert.match(await read('document.querySelector(".file-title").textContent'),/precise\.png/);
+   await wait(()=>read('(()=>{const b=[...document.querySelectorAll(".mcp-item")].find(e=>e.textContent.includes("multi-columns.png"));if(!b||b.disabled)return false;b.click();return true;})()'));
+   await wait(()=>click("打开对应材质"));
+   await wait(()=>click("预览源帧 F2")).catch(async error=>{
+    console.log(await read('({file:document.querySelector(".file-title")?.innerText,dock:document.querySelector(".mcp-dock")?.innerText,notice:document.querySelector(".notice")?.innerText})'));
+    throw error;
+   });
+   await wait(()=>read('document.querySelector(".mcp-preview-banner")?.textContent.includes("源帧 F2")'));
+   await writeFile(join(dir,"mcp-unplayed-F2.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+   await wait(()=>click("预览源帧 F3"));
+   await wait(()=>read('document.querySelector(".mcp-preview-banner")?.textContent.includes("源帧 F3")'));
+   await wait(()=>click("返回画布"));
+   assert.deepEqual(await readFile(multiPath),png);
+   assert.equal(await readFile(multiPath+".mcmeta","utf8"),timings);
+   console.log(JSON.stringify({status:"PASS",phase:"3.6 native physical frames",dir,checks:["actual read, audit and proposal receipts","unplayed F2","repeated F3","incoming proposal preserved foreground asset","read-only preview did not write source"]}));
+  }
  }
  const ctmOption=process.argv.find(arg=>arg.startsWith("--ctm-root="));
  if (ctmOption) {

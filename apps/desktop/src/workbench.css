@@ -297,3 +297,16 @@ dialog p { margin: 8px 0 13px; line-height: 1.65; color: #c1cbbf; }
   .health-finding { flex-wrap: wrap; }
   .health-export-actions { flex-direction: column; align-items: flex-end; }
 }
+.mcp-activity { padding: 3px 11px; border-bottom: 1px solid var(--hair); }
+.mcp-activity summary { cursor: pointer; padding: 4px 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.mcp-activity summary strong { color: var(--body); margin-inline: 5px; }
+.mcp-activity summary small { overflow-wrap: anywhere; }
+.mcp-activity-detail { padding: 3px 0 5px; }
+.mcp-activity-choices,.mcp-frame-choices { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.mcp-activity-choices [aria-pressed="true"],.mcp-frame-choices [aria-pressed="true"] { color: #ffe1a8; border-color: #8d7b56; }
+.mcp-frame-choices small { color: var(--muted); font-size: 10px; }
+.mcp-frame-choices select { font: inherit; color: var(--body); background: #1b211d; border: 1px solid var(--hair); border-radius: 4px; padding: 4px; max-width: 100%; }
+.mcp-receipt { padding: 6px 0 2px; font-size: 11px; }
+.mcp-receipt > div small { color: var(--muted); }
+.mcp-receipt .btn { margin-top: 4px; }
+.mcp-receipt-path,.mcp-detail > strong { overflow-wrap: anywhere; white-space: normal; }

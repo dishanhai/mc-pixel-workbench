@@ -78,6 +78,20 @@ pub(crate) struct Proposal {
     edits: Vec<PixelEdit>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Activity {
+    session_id: String,
+    sequence: u64,
+    kind: &'static str,
+    actor: &'static str,
+    asset_id: Option<String>,
+    proposal_id: Option<String>,
+    revision: Option<u64>,
+    base_revision: Option<u64>,
+    saved_exact: Option<bool>,
+}
+
 pub(crate) struct Inbox {
     key: String,
     epoch: String,
@@ -85,6 +99,8 @@ pub(crate) struct Inbox {
     seen_cli: bool,
     project_palette_path: Option<PathBuf>,
     entries: Vec<Proposal>,
+    activity: std::collections::VecDeque<Activity>,
+    activity_sequence: u64,
 }
 
 #[derive(Deserialize)]
@@ -289,7 +305,32 @@ impl Inbox {
             seen_cli: false,
             project_palette_path: None,
             entries: Vec::new(),
+            activity: Default::default(),
+            activity_sequence: 0,
         }
+    }
+
+    pub(crate) fn activity(&self) -> Vec<Activity> {
+        self.activity.iter().cloned().collect()
+    }
+
+    pub(crate) fn record(&mut self, kind: &'static str, actor: &'static str, receipt: &Value) {
+        let string = |key| receipt[key].as_str().map(str::to_owned);
+        self.activity_sequence += 1;
+        self.activity.push_front(Activity {
+            session_id: self.public_session_id.clone(),
+            sequence: self.activity_sequence,
+            kind,
+            actor,
+            asset_id: string("assetId"),
+            proposal_id: string("proposalId"),
+            revision: receipt["revision"].as_u64(),
+            base_revision: receipt["baseRevision"].as_u64(),
+            saved_exact: (kind == "source_save")
+                .then(|| receipt["saved"].as_bool())
+                .flatten(),
+        });
+        self.activity.truncate(32);
     }
 
     pub(crate) fn set_project_palette_path(&mut self, path: Option<PathBuf>) {
@@ -459,16 +500,17 @@ impl Inbox {
     }
 
     pub(crate) fn observe(&mut self, doc: &Snapshot, saved: bool) {
+        let mut save_receipts = Vec::new();
         for proposal in self
             .entries
             .iter_mut()
             .filter(|p| p.asset_id == doc.asset_id)
         {
-            if saved
+            let observed_save = saved
                 && !doc.dirty
                 && proposal.applied_revision.is_some()
-                && proposal.source_save_revision.is_none()
-            {
+                && proposal.source_save_revision.is_none();
+            if observed_save {
                 // First explicit source PNG save after application, never export or sidecar save.
                 proposal.source_save_revision = Some(doc.revision);
             }
@@ -490,6 +532,14 @@ impl Inbox {
                     proposal.saved = true;
                 }
             }
+            if observed_save {
+                let mut receipt = json!(proposal);
+                receipt["revision"] = json!(doc.revision);
+                save_receipts.push(receipt);
+            }
+        }
+        for receipt in save_receipts {
+            self.record("source_save", "user", &receipt);
         }
     }
 
@@ -524,6 +574,8 @@ impl Inbox {
             proposal.revision = Some(snapshot.revision);
         }
         self.observe(&snapshot, false);
+        let receipt = json!(self.entry(id)?);
+        self.record("adopt", "user", &receipt);
         Ok(snapshot)
     }
 
@@ -532,6 +584,8 @@ impl Inbox {
         if let Some(proposal) = self.entries.iter_mut().find(|p| p.proposal_id == id) {
             proposal.state = Status::Rejected;
         }
+        let receipt = json!(self.entry(id)?);
+        self.record("reject", "user", &receipt);
         Ok(())
     }
 
@@ -1086,6 +1140,31 @@ mod tests {
         assert_eq!(p.source_save_revision, Some(c.revision));
         assert_eq!(p.state, Status::Stale);
         assert!(!p.saved);
+        let activities = inbox.activity();
+        assert_eq!(activities[0].kind, "source_save");
+        assert_eq!(activities[0].actor, "user");
+        assert_eq!(activities[0].revision, Some(c.revision));
+        assert_eq!(activities[0].saved_exact, Some(false));
+        assert_eq!(activities[1].kind, "adopt");
+    }
+
+    #[test]
+    fn activity_is_bounded_scoped_and_sanitized() {
+        let mut inbox = Inbox::new("private-key".into());
+        let supplied = json!({"assetId":ASSET,"revision":3,"workspaceSession":inbox.epoch,"workspaceKey":inbox.key,"secret":"omitted"});
+        for _ in 0..34 {
+            inbox.record("inspect", "mcp", &supplied);
+        }
+        let entries = inbox.activity();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries[0].sequence, 34);
+        assert_eq!(entries[31].sequence, 3);
+        assert_eq!(entries[0].revision, Some(3));
+        let serialized = json!(entries[0]).to_string();
+        assert!(!serialized.contains(&inbox.epoch));
+        assert!(!serialized.contains(&inbox.key));
+        assert!(!serialized.contains("omitted"));
+        assert!(Inbox::new("private-key".into()).activity().is_empty());
     }
 
     #[test]

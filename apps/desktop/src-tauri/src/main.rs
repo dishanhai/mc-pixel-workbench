@@ -22,7 +22,7 @@ use texture_core::{
 };
 use texture_link::{workspace_key, DesktopServer, LinkError, Method, Request};
 
-use proposal_link::{Inbox, Proposal};
+use proposal_link::{Activity, Inbox, Proposal};
 
 const INBOX_EVENT: &str = "mcp-inbox-changed";
 const PALETTE_PAGE_SIZE: usize = 64;
@@ -149,6 +149,7 @@ struct McpState {
     seen_cli: bool,
     error: Option<String>,
     proposals: Vec<Proposal>,
+    activity: Vec<Activity>,
 }
 
 #[derive(Serialize)]
@@ -670,6 +671,7 @@ fn snapshot_mcp(state: &Desktop) -> McpState {
         listening: inbox.is_some() && state.listening,
         seen_cli: inbox.is_some_and(Inbox::seen_cli),
         error: state.link_error.clone(),
+        activity: inbox.map(Inbox::activity).unwrap_or_default(),
         proposals: inbox
             .map(|inbox| inbox.entries().to_vec())
             .unwrap_or_default(),
@@ -734,8 +736,9 @@ async fn receive(app: &AppHandle, request: Request) -> Result<Value, LinkError> 
             .map_err(|_| {
                 LinkError::new("PALETTE_FAILED", "The desktop palette worker failed.")
             })??;
-        return with_link(app, false, |inbox, workspace| {
+        return with_link(app, true, |inbox, workspace| {
             inbox.validate_palette(workspace, &stamp)?;
+            inbox.record("inspect", "mcp", &result["data"]);
             Ok(result)
         });
     }
@@ -746,14 +749,24 @@ async fn receive(app: &AppHandle, request: Request) -> Result<Value, LinkError> 
         let (stamp, result) = tauri::async_runtime::spawn_blocking(move || work.run())
             .await
             .map_err(|_| LinkError::new("AUDIT_FAILED", "The desktop audit worker failed."))??;
-        return with_link(app, false, |inbox, workspace| {
+        return with_link(app, true, |inbox, workspace| {
             inbox.validate_audit(workspace, &stamp)?;
+            inbox.record("audit", "mcp", &result["data"]);
             Ok(result)
         });
     }
-    let announce = matches!(request.method, Method::Probe | Method::Propose);
-    with_link(app, announce, |inbox, workspace| {
-        inbox.dispatch(workspace, request)
+    let kind = match request.method {
+        Method::Probe => "probe",
+        Method::List => "list",
+        Method::Inspect => "inspect",
+        Method::Propose => "propose",
+        Method::ProposalStatus => "status",
+        Method::Audit => unreachable!("handled above"),
+    };
+    with_link(app, true, |inbox, workspace| {
+        let result = inbox.dispatch(workspace, request)?;
+        inbox.record(kind, "mcp", &result["data"]);
+        Ok(result)
     })
 }
 

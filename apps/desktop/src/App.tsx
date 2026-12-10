@@ -12,7 +12,7 @@ import { ConnectedPane } from "./ConnectedPane.tsx";
 import { MaterialHealth } from "./MaterialHealth.tsx";
 import type { HealthAsset, HealthScope } from "./material-health.ts";
 import { healthRequest, locateHealthAsset, NEW_HEALTH_ASSET } from "./material-health.ts";
-import { candidatePreview, stepForEdit } from "./mcp-preview.ts";
+import { candidateFrames, candidatePreview, matchesCandidate } from "./mcp-preview.ts";
 import { PalettePane } from "./PalettePane.tsx";
 import { TimelinePane } from "./TimelinePane.tsx";
 import { atTick, sourceRegion, starts } from "./timeline-clock.ts";
@@ -45,7 +45,7 @@ const number = new Intl.NumberFormat("zh-CN");
 const byteSize = (bytes: number) => bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " KB";
 const PAGE_SIZE = 120;
 type CopyDraft = { doc: Snapshot; at: number; name: string; edits: Map<number, PixelEdit> };
-const EMPTY_MCP: McpState = { enabled: false, listening: false, seenCli: false, error: null, proposals: [] };
+const EMPTY_MCP: McpState = { enabled: false, listening: false, seenCli: false, error: null, proposals: [], activity: [] };
 
 export function App() {
   const [project, setProject] = useState<Project | null>(null);
@@ -85,11 +85,13 @@ export function App() {
   const [showMcp, setShowMcp] = useState(false);
   const [mcp, setMcp] = useState<McpState>(EMPTY_MCP);
   const [proposalDetail, setProposalDetail] = useState<ProposalDetail | null>(null);
-  const [previewing, setPreviewing] = useState(false);
+  const [previewFrame, setPreviewFrame] = useState<number | null>(null);
   const mcpRefresh = useRef(0);
   const selectedProposal = proposalDetail && mcp.proposals.find(p => p.proposalId === proposalDetail.proposal.proposalId);
-  const activePreview = Boolean(previewing && selectedProposal?.state === "proposal" &&
-    selectedProposal.assetId === doc?.assetId && selectedProposal.baseRevision === doc?.revision);
+  const frames = useMemo(() => doc && proposalDetail && matchesCandidate(doc,selectedProposal)
+    ? candidateFrames(doc,proposalDetail.edits) : [], [doc, proposalDetail, selectedProposal?.state, selectedProposal?.assetId, selectedProposal?.baseRevision]);
+  const previewTile = previewFrame === null ? null : frames.find(tile => tile.frame === previewFrame);
+  const activePreview = Boolean(previewTile);
   const canvasDoc = useMemo(() => doc && activePreview && proposalDetail ? candidatePreview(doc, proposalDetail.edits) : doc,
     [doc, activePreview, proposalDetail]);
   const pendingMcp = mcp.proposals.filter(entry => entry.state === "proposal").length;
@@ -107,7 +109,7 @@ export function App() {
   const offset = Math.min(page, Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1)) * PAGE_SIZE;
   const displayedDoc = imageDraft?.doc ?? copy?.doc ?? canvasDoc;
   const renderAssetId = imageDraft ? ":new-png" : doc?.assetId;
-  const selectedFrame = copy && doc?.animation ? doc.height / doc.animation.frameHeight : source;
+  const selectedFrame = copy && doc?.animation ? doc.height / doc.animation.frameHeight : previewTile?.frame ?? source;
   const region = useMemo(() => displayedDoc ? sourceRegion(displayedDoc.width, displayedDoc.height,
     displayedDoc.animation, imageDraft ? -1 : selectedFrame) : null,
     [displayedDoc?.width, displayedDoc?.height, displayedDoc?.animation, imageDraft !== null, selectedFrame]);
@@ -148,7 +150,7 @@ export function App() {
 
   function newTexture(next: Snapshot | null) {
     setHealthFocus(null);
-    setPreviewing(false);
+    setPreviewFrame(null);
     setDoc(next);
     setBaseline(next && (draftBaselines.current.get(next.assetId) ?? next));
     setDiff(null);
@@ -165,9 +167,14 @@ export function App() {
   }
 
   function acceptProject(next: Project) {
-    if (project?.sessionId !== next.sessionId) { setRecent([]); draftBaselines.current.clear(); }
+    if (project?.sessionId !== next.sessionId) {
+      setRecent([]);
+      draftBaselines.current.clear();
+      setMcp(EMPTY_MCP);
+      refreshMcp();
+    }
     setProposalDetail(null);
-    setPreviewing(false);
+    setPreviewFrame(null);
     setProject(next);
     setQuery("");
     setPage(0);
@@ -241,6 +248,7 @@ export function App() {
       draftBaselines.current.clear();
       setRecent([]);
       setProposalDetail(null);
+      mcpRefresh.current++;
       setMcp(EMPTY_MCP);
       setQuery("");
       setPage(0);
@@ -276,7 +284,7 @@ export function App() {
   function createImage(w: number, h: number, filled: boolean) {
     draftGeneration.current++;
     setImageDraft(newImage(w, h, filled ? color : [0, 0, 0, 0]));
-    setNewSize(null); setTool("pen"); setPlaying(false); setPreviewing(false); setPoint(null);
+    setNewSize(null); setTool("pen"); setPlaying(false); setPreviewFrame(null); setPoint(null);
     setFailure(null); setStatus("新 PNG 草稿 · 未写入磁盘");
   }
   function commitLocal(edits: PixelEdit[], label: string) {
@@ -494,7 +502,7 @@ export function App() {
       mcpRefresh.current++;
       setMcp(next);
       setProposalDetail(null);
-      setPreviewing(false);
+      setPreviewFrame(null);
       setStatus(next.enabled ? "当前工作区允许 MCP 查看和提案" : "MCP 联动已关闭");
     });
   }
@@ -502,30 +510,29 @@ export function App() {
   function selectProposal(proposalId: string) {
     void run("读取 MCP 候选", async () => {
       setProposalDetail(await api.mcpProposal(proposalId));
-      setPreviewing(false);
+      setPreviewFrame(null);
       refreshMcp();
     });
   }
 
-  function mcpPreview() {
-    if (activePreview) { setPreviewing(false); return; }
-    if (!doc || !proposalDetail?.edits[0]) return;
+  function mcpPreview(frame: number | null) {
+    if (frame === null) { setPreviewFrame(null); return; }
+    if (working.current || live.current.stroke || !frames.some(tile => tile.frame === frame)) return;
     setPlaying(false);
-    setSource(doc.animation?.frames[stepForEdit(doc, proposalDetail.edits[0])]?.index ?? -1);
-    setPreviewing(true);
+    setPoint(null);
+    setPreviewFrame(frame);
   }
-
   function applyMcp() {
-    if (!selectedProposal || !doc || selectedProposal.state !== "proposal") return;
+    if (!selectedProposal || !matchesCandidate(doc,selectedProposal)) return;
     void mutate("采纳 MCP 候选到草稿", snapshot => api.applyProposal(snapshot, selectedProposal.proposalId))
-      .then(ok => { if (ok) setPreviewing(false); });
+      .then(ok => { if (ok) setPreviewFrame(null); });
   }
 
   function rejectMcp() {
     if (!selectedProposal || selectedProposal.state !== "proposal") return;
     void run("拒绝 MCP 候选", async () => {
       await api.rejectProposal(selectedProposal.proposalId);
-      setPreviewing(false);
+      setPreviewFrame(null);
       setStatus("已拒绝 MCP 候选，文件未改动");
     });
   }
@@ -626,7 +633,7 @@ export function App() {
       <div className="brand"><Mark/><div><h1>像素工坊</h1><span>MINECRAFT TEXTURE WORKBENCH</span></div></div>
       <div className="project-actions">
         <button className="btn mcp-toggle" aria-pressed={showMcp} onClick={() => {
-          if (showMcp) setPreviewing(false);
+          if (showMcp) setPreviewFrame(null);
           setShowMcp(!showMcp);
           if (!showMcp) refreshMcp();
         }}>MCP {pendingMcp > 0 && <span className="mcp-badge">{pendingMcp}</span>}</button>
@@ -690,8 +697,8 @@ export function App() {
         </div>}
 
         {showMcp && !copy && !imageDraft && <McpDock state={mcp} detail={proposalDetail} doc={doc}
-          busy={Boolean(busy)} workspace={Boolean(project)} previewing={activePreview}
-          onClose={() => { setShowMcp(false); setPreviewing(false); }}
+          busy={Boolean(busy)} workspace={Boolean(project)} frames={frames} previewFrame={previewTile?.frame ?? null}
+          onClose={() => { setShowMcp(false); setPreviewFrame(null); }}
           onToggle={toggleMcp} onSelect={selectProposal} onFocus={openAsset} onPreview={mcpPreview}
           onApply={applyMcp} onReject={rejectMcp}/>}
         {displayedDoc && region ? <>
@@ -717,7 +724,7 @@ export function App() {
           </div>
           {!displayedDoc.writable && <p className="read-only"><Icon name="lock"/> {displayedDoc.readOnlyReason ?? "此 PNG 只能查看，不会转换或写入。"}</p>}
 
-          {activePreview && <p className="mcp-preview-banner" role="status"><Icon name="diff"/> MCP 候选预览 · 未写入画布或磁盘</p>}
+          {activePreview && <p className="mcp-preview-banner" role="status"><Icon name="diff"/> 只读候选预览{previewTile && previewTile.frame >= 0 ? " · 源帧 F" + previewTile.frame : ""} · 未采纳、未写入磁盘</p>}
           {copy && <section className="copy-edit">
             <strong>新源帧 · 只编辑新增图块</strong>
             <span>另存会复制当前像素与时序草稿，不会写入原文件。</span>
@@ -727,7 +734,7 @@ export function App() {
             <button className="btn primary compact" disabled={Boolean(busy) || !copy.name.trim()} onClick={saveCopy}>另存 PNG 和时序</button>
           </section>}
           <PixelCanvas key={renderAssetId + (copy ? ":new-frame" : "")} doc={displayedDoc} region={region} tool={tool} color={color}
-            changeBounds={activePreview && !imageDraft ? selectedProposal?.diff.bounds ?? null
+            changeBounds={activePreview && !imageDraft ? previewTile?.bounds ?? null
               : !imageDraft && comparison && diff?.revision === doc?.revision ? diff?.bounds ?? null : null}
             healthFocus={healthFocus?.assetId === displayedDoc.assetId && healthFocus.revision === displayedDoc.revision
               && healthFocus.frame === (imageDraft ? -1 : selectedFrame)

@@ -98,7 +98,18 @@ export type Proposal = {
     pixelsTruncated: boolean;
   };
 };
-export type McpState = { enabled: boolean; listening: boolean; seenCli: boolean; error: string | null; proposals: Proposal[] };
+export type McpActivity = {
+  sessionId: string;
+  sequence: number;
+  kind: "probe" | "list" | "inspect" | "audit" | "propose" | "status" | "adopt" | "reject" | "source_save";
+  actor: "mcp" | "user";
+  assetId: string | null;
+  proposalId: string | null;
+  revision: number | null;
+  baseRevision: number | null;
+  savedExact: boolean | null;
+};
+export type McpState = { enabled: boolean; listening: boolean; seenCli: boolean; error: string | null; proposals: Proposal[]; activity: McpActivity[] };
 export type ProposalDetail = { proposal: Proposal; edits: PixelEdit[] };
 
 export const native = isTauri();

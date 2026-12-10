@@ -1,4 +1,7 @@
-import type { McpState, Proposal, ProposalDetail, RGBA, Snapshot } from "./api.ts";
+import { useState } from "react";
+import type { McpActivity, McpState, Proposal, ProposalDetail, RGBA, Snapshot } from "./api.ts";
+import type { CandidateFrame } from "./mcp-preview.ts";
+import { matchesCandidate, receiptDetail, receiptLabel } from "./mcp-preview.ts";
 import { Icon } from "./icons.tsx";
 
 const names: Record<Proposal["state"], string> = {
@@ -12,26 +15,46 @@ function Color({ value }: { value: RGBA }) {
   </span>;
 }
 
-export function McpDock({ state, detail, doc, workspace, busy, previewing, onClose, onToggle, onSelect, onFocus, onPreview, onApply, onReject }: {
+function Receipt({ activity, onFocus, busy }: { activity: McpActivity; busy: boolean; onFocus: (assetId: string) => void }) {
+  return <div className="mcp-receipt">
+    <div><strong>{receiptLabel(activity)}</strong> <small>{activity.actor === "user" ? "你" : "MCP 客户端"} · #{activity.sequence}</small></div>
+    {activity.assetId && <div className="mcp-receipt-path">{activity.assetId}</div>}
+    <p className="mcp-box">{receiptDetail(activity)}</p>
+    {activity.assetId && <button className="btn compact" disabled={busy}
+      onClick={() => onFocus(activity.assetId!)}>打开活动材质</button>}
+  </div>;
+}
+
+export function McpDock({ state, detail, doc, workspace, busy, frames, previewFrame, onClose, onToggle, onSelect, onFocus, onPreview, onApply, onReject }: {
   state: McpState;
   detail: ProposalDetail | null;
   doc: Snapshot | null;
   workspace: boolean;
   busy: boolean;
-  previewing: boolean;
+  frames: CandidateFrame[];
+  previewFrame: number | null;
   onClose: () => void;
   onToggle: () => void;
   onSelect: (proposalId: string) => void;
   onFocus: (assetId: string) => void;
-  onPreview: () => void;
+  onPreview: (frame: number | null) => void;
   onApply: () => void;
   onReject: () => void;
 }) {
   const current = detail && state.proposals.find(p => p.proposalId === detail.proposal.proposalId);
   const isCurrentAsset = current && doc?.assetId === current.assetId;
-  const matches = isCurrentAsset && doc?.revision === current.baseRevision;
+  const matches = matchesCandidate(doc,current);
   const pending = current?.state === "proposal";
   const candidates = [...state.proposals].reverse();
+  const [receiptId,setReceiptId] = useState<string | null>(null);
+  const receiptKey = (item: McpActivity) => item.sessionId + ":" + item.sequence;
+  const activity = state.activity ?? [];
+  const recent = activity.slice(0,8);
+  const focusedReceipt = receiptId === null ? null : activity.find(item => receiptKey(item) === receiptId);
+  const displayedReceipt = receiptId === null ? recent[0] : focusedReceipt;
+  const proposalSave = current && activity.find(item => item.proposalId === current.proposalId && item.kind === "source_save");
+  const proposalAdopt = current && activity.find(item => item.proposalId === current.proposalId && item.kind === "adopt");
+  const proposalReject = current && activity.find(item => item.proposalId === current.proposalId && item.kind === "reject");
   return <section className="mcp-dock" aria-label="MCP 桌面联动">
     <header className="mcp-head">
       <span className="kicker">MCP / REVIEW</span>
@@ -43,6 +66,20 @@ export function McpDock({ state, detail, doc, workspace, busy, previewing, onClo
       </button>
       <button className="icon-btn" onClick={onClose} title="收起候选栏" aria-label="收起 MCP 候选栏"><Icon name="close"/></button>
     </header>
+    {recent.length > 0 && <details className="mcp-activity">
+      <summary><span>最近活动</span> <strong>{receiptLabel(recent[0])}</strong>
+        <small title={recent[0].assetId ?? undefined}>{recent[0].assetId?.split("/").at(-1) ?? "无材质对象"}</small>
+      </summary>
+      <section className="mcp-activity-detail" aria-label="MCP 活动回执">
+        <div className="mcp-activity-choices" role="group" aria-label="近期操作">
+          {recent.map(item => <button key={receiptKey(item)} className="btn compact"
+            aria-pressed={item === displayedReceipt}
+            onClick={() => setReceiptId(receiptKey(item))}>#{item.sequence} {receiptLabel(item)}</button>)}
+        </div>
+        {displayedReceipt ? <Receipt activity={displayedReceipt} busy={busy} onFocus={onFocus}/>
+          : <p className="mcp-box">所选回执已超出本会话的近期保留范围，请选择一条仍可查看的回执。</p>}
+      </section>
+    </details>}
     {state.error && <p className="mcp-explain" role="alert">{state.error}</p>}
     {!workspace ? <p className="mcp-explain">先打开资源目录，再授权同一个工作区。</p> :
       !state.enabled ? <p className="mcp-explain">开启后，本机 MCP 可查看当前工作区并提交候选。只有你能在工作台采纳和保存。</p> :
@@ -62,14 +99,32 @@ export function McpDock({ state, detail, doc, workspace, busy, previewing, onClo
           <span className="mcp-box mono">区域 ({current.diff.bounds.x}, {current.diff.bounds.y}) · {current.diff.bounds.width}×{current.diff.bounds.height}</span>
           <div className="mcp-pixels">{current.diff.pixels.map(pixel =>
             <span className="mono" key={pixel.x + ":" + pixel.y}>({pixel.x},{pixel.y}) <Color value={pixel.before}/> → <Color value={pixel.after}/></span>)}</div>
-          {current.diff.pixelsTruncated && <small className="mcp-box">仅列出前 {current.diff.pixels.length} 个坐标；区域标记覆盖全部改动。</small>}
+          {current.diff.pixelsTruncated && <small className="mcp-box">仅列出前 {current.diff.pixels.length} 个坐标。源帧和每帧边框按候选的全部改动计算。</small>}
           {current.state === "draft" && <p className="mcp-box">变更已进入画布。可撤销，确认后用顶部「保存」。</p>}
+          {proposalAdopt && current.state !== "draft" && <p className="mcp-box">采纳回执：{receiptDetail(proposalAdopt)}</p>}
+          {proposalReject && <p className="mcp-box">拒绝回执：{receiptDetail(proposalReject)}</p>}
+          {proposalSave && <p className="mcp-box">保存回执：{receiptDetail(proposalSave)}</p>}
+          {current.state === "saved" && !proposalSave && <p className="mcp-box">候选已保存；近期保存详情不再可用。</p>}
           {current.state === "stale" && <p className="mcp-box">源文档已变更，不可再采纳。请让 MCP 按当前版本重新提交。</p>}
           {pending && <div className="mcp-buttons">
             {!isCurrentAsset && <button className="btn compact" disabled={busy} onClick={() => onFocus(current.assetId)}>打开对应材质</button>}
-            {matches && <button className="btn compact" aria-pressed={previewing} disabled={busy} onClick={onPreview}>{previewing ? "返回画布" : "在画布预览"}</button>}
+            {matches && previewFrame !== null && <button className="btn compact" disabled={busy}
+              onClick={() => onPreview(null)}>返回画布</button>}
+            {matches && previewFrame === null && frames.some(tile => tile.frame === -1) && <button className="btn compact"
+              disabled={busy} onClick={() => onPreview(-1)}>在画布预览</button>}
             <button className="btn compact" disabled={busy} onClick={onReject}>拒绝</button>
             <button className="btn primary compact" disabled={!matches || busy} onClick={onApply}>采纳到草稿</button>
+          </div>}
+          {matches && frames.some(tile => tile.frame >= 0) && <div className="mcp-frame-choices" role="group" aria-label="候选源帧">
+            <span className="mcp-box">候选源帧 · {frames.length} 帧</span>
+            {frames.length <= 8 ? frames.map(tile => <button className="btn compact" key={tile.frame}
+              aria-label={"预览源帧 F" + tile.frame} aria-pressed={previewFrame === tile.frame} disabled={busy} onClick={() => onPreview(tile.frame)}>
+              预览源帧 F{tile.frame}<small aria-hidden="true"> · {tile.changed} px</small></button>)
+              : <select aria-label="预览候选源帧" value={previewFrame ?? ""} disabled={busy}
+                onChange={event => onPreview(event.target.value ? Number(event.target.value) : null)}>
+                <option value="">选择源帧</option>
+                {frames.map(tile => <option value={tile.frame} key={tile.frame}>F{tile.frame} · {tile.changed} px</option>)}
+              </select>}
           </div>}
         </div> : <p className="mcp-explain">选择候选查看改动。预览和提案都不会写文件。</p>}
       </div>}
