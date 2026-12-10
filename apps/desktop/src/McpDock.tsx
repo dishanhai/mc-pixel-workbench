@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { McpActivity, McpState, Proposal, ProposalDetail, RGBA, Snapshot } from "./api.ts";
 import type { CandidateFrame } from "./mcp-preview.ts";
-import { matchesCandidate, receiptDetail, receiptLabel } from "./mcp-preview.ts";
+import { EMPTY_RECEIPTS, matchesCandidate, receiptDetail, receiptLabel, receiveReceipts, toggleReceiptFollow } from "./mcp-preview.ts";
+import "./receipt-motion.css";
 import { Icon } from "./icons.tsx";
 
 const names: Record<Proposal["state"], string> = {
@@ -25,12 +26,13 @@ function Receipt({ activity, onFocus, busy }: { activity: McpActivity; busy: boo
   </div>;
 }
 
-export function McpDock({ state, detail, doc, workspace, busy, frames, previewFrame, onClose, onToggle, onSelect, onFocus, onPreview, onApply, onReject }: {
+export function McpDock({ state, detail, doc, workspace, busy, visible = true, frames, previewFrame, onClose, onToggle, onSelect, onFocus, onPreview, onApply, onReject }: {
   state: McpState;
   detail: ProposalDetail | null;
   doc: Snapshot | null;
   workspace: boolean;
   busy: boolean;
+  visible?: boolean;
   frames: CandidateFrame[];
   previewFrame: number | null;
   onClose: () => void;
@@ -46,12 +48,24 @@ export function McpDock({ state, detail, doc, workspace, busy, frames, previewFr
   const matches = matchesCandidate(doc,current);
   const pending = current?.state === "proposal";
   const candidates = [...state.proposals].reverse();
-  const [receiptId,setReceiptId] = useState<string | null>(null);
+  const [view,setView] = useState(EMPTY_RECEIPTS);
+  const incoming = state.activity;
+  useEffect(() => {
+    // An IPC failure isn't a verified link reset. Preserve the same-session visual snapshot until the next actual receipt window.
+    if (visible && (incoming?.length || !state.error)) setView(old => receiveReceipts(old,incoming ?? []));
+  }, [incoming,state.error,visible]);
+  if (!visible) return null;
+  const activity = incoming ?? [];
+  const now = activity[0], previous = view.latest[0];
+  const sameSession = now ? now.sessionId === previous?.sessionId : Boolean(state.error && previous);
+  const visibleReceipts = sameSession ? view.frozen ?? view.latest : activity;
+  const paused = sameSession && view.frozen !== null;
+  const omitted = sameSession ? view.omitted : 0;
+  const pinned = sameSession ? view.pinned : null;
+  const recent = visibleReceipts.slice(0,8);
   const receiptKey = (item: McpActivity) => item.sessionId + ":" + item.sequence;
-  const activity = state.activity ?? [];
-  const recent = activity.slice(0,8);
-  const focusedReceipt = receiptId === null ? null : activity.find(item => receiptKey(item) === receiptId);
-  const displayedReceipt = receiptId === null ? recent[0] : focusedReceipt;
+  const displayedReceipt = pinned ?? recent[0];
+  const outsideWindow = !!pinned && !visibleReceipts.some(item => item.sequence === pinned.sequence);
   const proposalSave = current && activity.find(item => item.proposalId === current.proposalId && item.kind === "source_save");
   const proposalAdopt = current && activity.find(item => item.proposalId === current.proposalId && item.kind === "adopt");
   const proposalReject = current && activity.find(item => item.proposalId === current.proposalId && item.kind === "reject");
@@ -59,25 +73,36 @@ export function McpDock({ state, detail, doc, workspace, busy, frames, previewFr
     <header className="mcp-head">
       <span className="kicker">MCP / REVIEW</span>
       <h2>候选变更</h2>
-      <span className="mcp-state">{state.error ? "连接不可用" : state.seenCli ? "已收到客户端连接探测" :
-        state.listening ? "等待客户端连接" : state.enabled ? "联动初始化中" : "尚未启用"}</span>
+      <span className="mcp-state">{state.error ? "连接不可用" : state.seenCli ? "曾收到客户端连接探测" :
+        state.listening ? "本机入口已开启" : state.enabled ? "联动初始化中" : "尚未启用"}</span>
       <button className="btn compact" onClick={onToggle} disabled={!workspace || busy}>
         {state.enabled ? "关闭联动" : "开启本机联动"}
       </button>
       <button className="icon-btn" onClick={onClose} title="收起候选栏" aria-label="收起 MCP 候选栏"><Icon name="close"/></button>
     </header>
-    {recent.length > 0 && <details className="mcp-activity">
-      <summary><span>最近活动</span> <strong>{receiptLabel(recent[0])}</strong>
-        <small title={recent[0].assetId ?? undefined}>{recent[0].assetId?.split("/").at(-1) ?? "无材质对象"}</small>
+    {(recent.length > 0 || state.enabled) && <details className="mcp-activity">
+      <summary className="mcp-follow-summary" data-receipt-sequence={recent[0]?.sequence}
+        data-receipt-head={view.latest[0]?.sequence}>
+        <span>最近活动{paused && " · 已暂停"}</span>
+        {recent[0] ? <><strong>{receiptLabel(recent[0])}</strong>
+          <small title={recent[0].assetId ?? undefined}>{recent[0].assetId?.split("/").at(-1) ?? "无材质对象"}</small></>
+          : <small>尚无已确认回执</small>}
       </summary>
       <section className="mcp-activity-detail" aria-label="MCP 活动回执">
+        <div className="mcp-follow">
+          <button className="btn compact" disabled={!recent.length || Boolean(state.error)} onClick={() => setView(toggleReceiptFollow)}>
+            {paused ? "继续跟随" : "暂停跟随"}</button>
+          {pinned && <button className="btn compact" onClick={() => setView(old => ({...old,pinned:null}))}>查看最新回执</button>}
+          <span>{state.error ? "连接状态未确认 · 以下为上次收到的回执" : paused ? "仅暂停显示；任务、候选和保存不受影响。" : "仅显示已确认回执，不代表模型正在运行。"}</span>
+        </div>
+        {omitted > 0 && <p className="mcp-gap" role="status">有 {omitted} 条回执已超出近期保留范围。</p>}
         <div className="mcp-activity-choices" role="group" aria-label="近期操作">
           {recent.map(item => <button key={receiptKey(item)} className="btn compact"
-            aria-pressed={item === displayedReceipt}
-            onClick={() => setReceiptId(receiptKey(item))}>#{item.sequence} {receiptLabel(item)}</button>)}
+            aria-pressed={displayedReceipt ? receiptKey(item) === receiptKey(displayedReceipt) : false}
+            onClick={() => setView(old => ({...old,pinned:item}))}>#{item.sequence} {receiptLabel(item)}</button>)}
         </div>
-        {displayedReceipt ? <Receipt activity={displayedReceipt} busy={busy} onFocus={onFocus}/>
-          : <p className="mcp-box">所选回执已超出本会话的近期保留范围，请选择一条仍可查看的回执。</p>}
+        {outsideWindow && <p className="mcp-box">保留的是已选回执，不在当前近期窗口内。</p>}
+        {displayedReceipt && <Receipt activity={displayedReceipt} busy={busy} onFocus={onFocus}/>}
       </section>
     </details>}
     {state.error && <p className="mcp-explain" role="alert">{state.error}</p>}

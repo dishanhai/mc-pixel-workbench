@@ -7,6 +7,7 @@ import { Icon, Mark } from "./icons.tsx";
 import { PixelCanvas, PreviewTile } from "./PixelCanvas.tsx";
 import type { Tool } from "./PixelCanvas.tsx";
 import { cssRgb, fitFrame } from "./pixels.ts";
+import { createMcpRefresh } from "./mcp-refresh.ts";
 import { McpDock } from "./McpDock.tsx";
 import { ConnectedPane } from "./ConnectedPane.tsx";
 import { MaterialHealth } from "./MaterialHealth.tsx";
@@ -16,7 +17,7 @@ import { healthRequest, locateHealthAsset, NEW_HEALTH_ASSET } from "./material-h
 import { candidateFrames, candidatePreview, matchesCandidate } from "./mcp-preview.ts";
 import { PalettePane } from "./PalettePane.tsx";
 import { TimelinePane } from "./TimelinePane.tsx";
-import { atTick, sourceRegion, starts } from "./timeline-clock.ts";
+import { atTick, playTimeline, sourceRegion, starts } from "./timeline-clock.ts";
 import { nextRecent } from "./palette-state.ts";
 import { editDraft, newImage, stepDraft, validSize } from "./precision.ts";
 import { currentDiskConflict, detectedDiskConflict, hasRescuableDraft } from "./draft-rescue.ts";
@@ -91,7 +92,8 @@ export function App() {
   const [mcp, setMcp] = useState<McpState>(EMPTY_MCP);
   const [proposalDetail, setProposalDetail] = useState<ProposalDetail | null>(null);
   const [previewFrame, setPreviewFrame] = useState<number | null>(null);
-  const mcpRefresh = useRef(0);
+  const mcpRefresh = useRef<ReturnType<typeof createMcpRefresh<McpState>> | null>(null);
+  const [mcpListenerError, setMcpListenerError] = useState<string | null>(null);
   const selectedProposal = proposalDetail && mcp.proposals.find(p => p.proposalId === proposalDetail.proposal.proposalId);
   const frames = useMemo(() => doc && proposalDetail && matchesCandidate(doc,selectedProposal)
     ? candidateFrames(doc,proposalDetail.edits) : [], [doc, proposalDetail, selectedProposal?.state, selectedProposal?.assetId, selectedProposal?.baseRevision]);
@@ -177,7 +179,7 @@ export function App() {
       draftBaselines.current.clear();
       setDetectedConflict(null);
       setMcp(EMPTY_MCP);
-      refreshMcp();
+      mcpRefresh.current?.reset();
     }
     setProposalDetail(null);
     setPreviewFrame(null);
@@ -265,7 +267,8 @@ export function App() {
       draftBaselines.current.clear();
       setRecent([]);
       setProposalDetail(null);
-      mcpRefresh.current++;
+      mcpRefresh.current?.setVisible(false);
+      mcpRefresh.current?.reset(false);
       setMcp(EMPTY_MCP);
       setQuery("");
       setPage(0);
@@ -500,32 +503,40 @@ export function App() {
   }
 
   function refreshMcp() {
-    if (!native) return;
-    const id = ++mcpRefresh.current;
-    void api.mcpState().then(state => {
-      if (id === mcpRefresh.current) setMcp(state);
-    }).catch(error => {
-      if (id === mcpRefresh.current) setMcp({ ...EMPTY_MCP, error: normalizeFailure(error).message });
-    });
+    mcpRefresh.current?.invalidate();
   }
 
   useEffect(() => {
     if (!native) return;
     let active = true;
-    const listener = listen("mcp-inbox-changed", () => { if (active) refreshMcp(); });
-    void listener.then(() => { if (active) refreshMcp(); })
-      .catch(error => { if (active) setMcp({ ...EMPTY_MCP, error: normalizeFailure(error).message }); });
+    const queue = createMcpRefresh(api.mcpState, setMcp, error => {
+      setMcp({ ...EMPTY_MCP, error: normalizeFailure(error).message });
+    });
+    setMcpListenerError(null);
+    mcpRefresh.current = queue;
+    const listener = listen("mcp-inbox-changed", () => { if (active) queue.invalidate(); });
+    void listener.then(() => { if (active) queue.invalidate(); })
+      .catch(error => { if (active) setMcpListenerError(normalizeFailure(error).message); });
     return () => {
       active = false;
-      mcpRefresh.current++;
+      queue.dispose();
+      mcpRefresh.current = null;
       void listener.then(unlisten => unlisten()).catch(() => {});
     };
-  }, []);
+  }, [native]);
+
+  const mcpVisible = showMcp && Boolean(project && !copy && !imageDraft);
+  useEffect(() => {
+    const sync = () => mcpRefresh.current?.setVisible(mcpVisible && !document.hidden);
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, [mcpVisible, native]);
 
   function toggleMcp() {
     void run(mcp.enabled ? "关闭 MCP 联动" : "开启 MCP 联动", async () => {
       const next = await api.setMcpEnabled(!mcp.enabled);
-      mcpRefresh.current++;
+      mcpRefresh.current?.reset();
       setMcp(next);
       setProposalDetail(null);
       setPreviewFrame(null);
@@ -626,22 +637,18 @@ export function App() {
   });
 
   useEffect(() => {
-    if (!playing || draftClock.length < 3) return;
-    const start = performance.now();
-    const currentTick = tick;
-    let timer: number;
-    const total = draftClock[draftClock.length - 1];
-    function update() {
-      const absolute = currentTick + Math.floor((performance.now() - start) / 50);
-      const position = absolute % total;
-      setTick(position);
-      const next = atTick(draftClock, position);
-      timer = window.setTimeout(update, Math.min(2_147_483_647,
-        Math.max(1, (absolute + draftClock[next + 1] - position - currentTick) * 50 - (performance.now() - start))));
-    }
-    update();
-    return () => window.clearTimeout(timer);
-    // Start from the current tick only when play starts or the timeline changes.
+    if (!playing) return;
+    return playTimeline(draftClock, tick, setTick, () => setPlaying(false), {
+      now: () => performance.now(),
+      arm: (callback, delay) => window.setTimeout(callback, delay),
+      disarm: timer => window.clearTimeout(timer),
+      hidden: () => document.hidden,
+      observeVisibility: callback => {
+        document.addEventListener("visibilitychange", callback);
+        return () => document.removeEventListener("visibilitychange", callback);
+      },
+    });
+    // Use the displayed tick when starting/reconfiguring; ticking must not restart the timer.
   }, [playing, draftClock]);
 
   const visibleDoc = imageDraft?.doc ?? doc;
@@ -662,10 +669,10 @@ export function App() {
       <div className="brand"><Mark/><div><h1>像素工坊</h1><span>MINECRAFT TEXTURE WORKBENCH</span></div></div>
       <div className="project-actions">
         <button className="btn mcp-toggle" aria-pressed={showMcp} onClick={() => {
-          if (showMcp) setPreviewFrame(null);
+          if (showMcp) { setPreviewFrame(null); mcpRefresh.current?.setVisible(false); }
           setShowMcp(!showMcp);
           if (!showMcp) refreshMcp();
-        }}>MCP {pendingMcp > 0 && <span className="mcp-badge">{pendingMcp}</span>}</button>
+        }}>MCP {showMcp && pendingMcp > 0 && <span className="mcp-badge">{pendingMcp}</span>}</button>
         <button className="btn" disabled={Boolean(busy)} onClick={pickWorkspace}><Icon name="folder"/> 工作区</button>
         <button className="btn" title="Ctrl+N" disabled={Boolean(busy || imageDraft || copy)} onClick={beginImage}><Icon name="plus"/> 新建 PNG</button>
         <button className="btn" title="Ctrl+O" disabled={Boolean(busy)} onClick={pickPng}><Icon name="file"/> 打开 PNG</button>
@@ -733,11 +740,11 @@ export function App() {
           </div>
         </div>}
 
-        {showMcp && !copy && !imageDraft && <McpDock state={mcp} detail={proposalDetail} doc={doc}
+        <McpDock visible={showMcp && !copy && !imageDraft} key={project?.sessionId ?? 0} state={mcpListenerError && !mcp.error ? { ...mcp, error: mcpListenerError } : mcp} detail={proposalDetail} doc={doc}
           busy={Boolean(busy)} workspace={Boolean(project)} frames={frames} previewFrame={previewTile?.frame ?? null}
-          onClose={() => { setShowMcp(false); setPreviewFrame(null); }}
+          onClose={() => { mcpRefresh.current?.setVisible(false); setShowMcp(false); setPreviewFrame(null); }}
           onToggle={toggleMcp} onSelect={selectProposal} onFocus={openAsset} onPreview={mcpPreview}
-          onApply={applyMcp} onReject={rejectMcp}/>}
+          onApply={applyMcp} onReject={rejectMcp}/>
         {displayedDoc && region ? <>
           <div className="tool-strip" role="group" aria-label="编辑工具">
             {tools.map(item => <button key={item.id} className="tool-btn"

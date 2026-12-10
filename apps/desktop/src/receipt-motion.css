@@ -1,0 +1,3 @@
+.mcp-follow { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 5px; color: var(--muted); font-size: 11px; }
+.mcp-follow-summary[data-receipt-sequence] > strong { color: var(--body); }
+.mcp-gap { font-size: 11px; color: var(--amber); margin: 3px 0 6px; }

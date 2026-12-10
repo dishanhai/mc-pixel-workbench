@@ -123,6 +123,19 @@ try {
   await wait(() => read("Boolean(button('打开 PNG'))"));
   await click("打开 PNG");
   await wait(() => read("Boolean(button('播放步 1，源帧 F0，2 tick'))"));
+  assert.ok(await read('getComputedStyle(button("播放动画预览")).transitionDuration.includes("0.1s")'));
+  await send("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
+  await wait(()=>read('getComputedStyle(button("播放动画预览")).transitionDuration.split(",").every(s=>s.trim()==="0s")'));
+  await click("播放动画预览");
+  await wait(()=>read('Boolean(button("暂停动画预览"))'));
+  await read('Object.defineProperty(document,"hidden",{configurable:true,value:true});document.dispatchEvent(new Event("visibilitychange"));');
+  await wait(()=>read('Boolean(button("播放动画预览"))'));
+  const paused=await read('document.querySelector(".timeline-scrub")?.value');
+  await read('delete document.hidden;document.dispatchEvent(new Event("visibilitychange"));');
+  await new Promise(r=>setTimeout(r,130));
+  assert.ok(await read('Boolean(button("播放动画预览"))'));
+  assert.equal(await read('document.querySelector(".timeline-scrub")?.value'),paused);
+  await send("Emulation.setEmulatedMedia",{features:[]});
   await click("本图用色");
   await wait(() => read("calls.at(-1)?.args.scope?.frameIndex === 0"));
   await click("播放步 2，源帧 F1，2 tick");
@@ -170,7 +183,7 @@ try {
   const wide = (await send("Page.captureScreenshot", {format:"png"})).data;
   await writeFile(join(out,"wide.png"), Buffer.from(wide,"base64"));
   console.log(JSON.stringify({status:"PASS",environment:"real Chromium; production frontend; fixture IPC",out,
-    checks:["selection vs palette target","edit source","repeated-step timing","absolute-tick comparison","move","switch/reopen draft","timing-only save","failed copy retains draft","new copy in asset list","narrow layout"]}));
+    checks:["reduced-motion CSS with active texture playback","simulated visibility pause without catch-up","selection vs palette target","edit source","repeated-step timing","absolute-tick comparison","move","switch/reopen draft","timing-only save","failed copy retains draft","new copy in asset list","narrow layout"]}));
 } finally {
   ws?.close();
   browser.kill();

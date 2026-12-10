@@ -162,13 +162,13 @@ try{
   console.log(JSON.stringify({status:"PASS",phase:"3.2 native transfer",dir,external,checks:[
     "two native import pickers","paired byte-exact import","export unsaved timing","preserve unknown fields","source files and draft untouched","single source frame no sidecar"]}));
  }
- if (process.argv.includes("--mcp") || process.argv.includes("--mcp-frames")) {
+ if (process.argv.some(arg=>arg==="--mcp"||arg==="--mcp-frames"||arg==="--live-receipts")) {
   assert.ok(await click("MCP"));
   await wait(()=>click("开启本机联动")).catch(async error=>{
    console.log(await read('document.querySelector(".mcp-dock")?.innerText??document.querySelector("main")?.innerText'));
    throw error;
   });
-  await wait(()=>read('document.querySelector(".mcp-state")?.textContent.includes("等待")'));
+  await wait(()=>read('/等待|本机入口已开启/.test(document.querySelector(".mcp-state")?.textContent??"")'));
   cli=spawn(resolve("target/debug/mc-pixel.exe"),["mcp","--desktop",dir],{windowsHide:true,stdio:["pipe","pipe","inherit"]});
   const lines=createInterface({input:cli.stdout})[Symbol.asyncIterator]();
   let rpcId=0;
@@ -235,6 +235,33 @@ try{
   assert.notDeepEqual(await readFile(file),bytes);
   assert.equal((await tool("inspect_asset",{assetId})).assetId,assetId);
   console.log(JSON.stringify({status:"PASS",phase:"3.3 native MCP",proposed,draftReceipt,saved}));
+  if (process.argv.includes("--live-receipts")) {
+   const seqExpr='Number(document.querySelector("[data-receipt-sequence]")?.getAttribute("data-receipt-sequence")||0)';
+   await wait(()=>read(seqExpr));
+   await wait(()=>read('document.querySelector("details.mcp-activity > summary")?.textContent.includes("读取材质")'));
+   await read('document.querySelector("details.mcp-activity > summary").click()');
+   await wait(()=>click("暂停跟随"));
+   const pausedSequence=await read(seqExpr);
+   await read('document.querySelector("input[aria-label=筛选材质]").focus()');
+   for(let i=0;i<40;i++) await tool("inspect_asset",{assetId});
+   await wait(async()=>await read('Number(document.querySelector("[data-receipt-head]")?.getAttribute("data-receipt-head")||0)')>=pausedSequence+40);
+   assert.equal(await read(seqExpr),pausedSequence);
+   assert.equal(await read('document.activeElement.getAttribute("aria-label")'),"筛选材质");
+   await wait(()=>click("继续跟随"));
+   await wait(async()=>await read(seqExpr)>=pausedSequence+40);
+   const gap=await wait(()=>read('document.querySelector(".mcp-gap")?.textContent'));
+   assert.match(gap,/有\s*8\s*条回执已超出近期保留范围/);
+   const samples=[];
+   for(let i=0;i<24;i++) {
+    const prior=await read(seqExpr);
+    const observed=read(`new Promise((resolve,reject)=>{const end=()=>{observer.disconnect();clearTimeout(timer);};const check=()=>{if(${seqExpr}>${prior}){end();resolve(true);}};const observer=new MutationObserver(check);const timer=setTimeout(()=>{end();reject(Error("receipt not rendered"));},2500);observer.observe(document.body,{subtree:true,attributes:true,attributeFilter:["data-receipt-sequence"],childList:true});check();})`);
+    const started=performance.now();
+    await tool("inspect_asset",{assetId}); await observed;
+    samples.push(performance.now()-started);
+   }
+   samples.sort((a,b)=>a-b);
+   console.log(JSON.stringify({status:"PASS",phase:"3.8 native realtime receipts",dir,checks:["40 real MCP reads while display paused","current editor focus unchanged","8 evicted receipts reported on resume","subsequent receipts visible"],observedRequestToDomMs:{count:samples.length,p50:Number(samples[11].toFixed(2)),p95:Number(samples[Math.ceil(samples.length*.95)-1].toFixed(2))}}));
+  }
   if (process.argv.includes("--mcp-frames")) {
    const multi="multi-columns.png", multiPath=join(dir,multi);
    const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAYAAADkOT91AAAAAXNSR0IArs4c6QAAAHFJREFUeAEBZgCZ/wCqAAD/qgAA/wAAqv8AAKr/AKoAAP+qAAD/AACq/wAAqv8AqgAA/6oAAP8AAKr/AACq/wAQIDCAcGBQAACqAP8AqgD/AERVZv+qu8x/AKoA/wCqAP8AAAAAAHMp5f8AqgD/AKoA/7NjJxHwLGdpAAAAAElFTkSuQmCC","base64");

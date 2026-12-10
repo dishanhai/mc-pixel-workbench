@@ -37,3 +37,62 @@ export function parseTicks(text: string): number | undefined {
   const ticks = Number(text);
   if (ticks > 0 && ticks <= 2_147_483_647) return ticks;
 }
+
+/** Presentation reference only: Minecraft runs at 20 ticks/s at full nominal speed. */
+const MS_PER_TICK = 50;
+const MAX_TIMER_MS = 2_147_483_647;
+
+type PlaybackEnvironment = {
+  now: () => number;
+  arm: (callback: () => void, delay: number) => number;
+  disarm: (timer: number) => void;
+  hidden: () => boolean;
+  observeVisibility: (callback: () => void) => () => void;
+};
+
+/** Loop source steps without interpolation; only one boundary timer is armed. */
+export function playTimeline(
+  boundaries: number[], initialTick: number,
+  onTick: (tick: number) => void, onHiddenPause: () => void,
+  env: PlaybackEnvironment,
+): () => void {
+  const total = boundaries.at(-1) ?? 0;
+  if (boundaries.length < 3 || total <= 0) return () => {};
+  if (env.hidden()) {
+    onHiddenPause();
+    return () => {};
+  }
+  const origin = env.now();
+  const firstTick = initialTick >= 0 && initialTick < total ? initialTick : 0;
+  let stopped = false;
+  let timer: number | undefined;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer !== undefined) env.disarm(timer);
+    unobserve();
+  };
+  function pauseIfHidden() {
+    if (!stopped && env.hidden()) {
+      stop();
+      onHiddenPause();
+    }
+  }
+  const unobserve = env.observeVisibility(pauseIfHidden);
+  function advance() {
+    if (stopped) return;
+    pauseIfHidden();
+    if (stopped) return;
+    timer = undefined;
+    const elapsed = Math.max(0, env.now() - origin);
+    const phase = firstTick * MS_PER_TICK + elapsed;
+    const position = Math.floor(phase / MS_PER_TICK) % total;
+    const remainder = phase % MS_PER_TICK;
+    const nextBoundary = boundaries[atTick(boundaries, position) + 1];
+    const delay = Math.min(MAX_TIMER_MS, Math.max(1, (nextBoundary - position) * MS_PER_TICK - remainder));
+    if (position !== initialTick || elapsed > 0) onTick(position);
+    if (!stopped) timer = env.arm(advance, delay);
+  }
+  advance();
+  return stop;
+}

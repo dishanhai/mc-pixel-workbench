@@ -78,3 +78,32 @@ export function receiptDetail(activity: McpActivity) {
           : "已保存源文件" + rev + "，与采纳版本是否一致未确认。";
   }
 }
+
+export type ReceiptView = {
+  latest: McpActivity[];
+  frozen: McpActivity[] | null;
+  pinned: McpActivity | null;
+  omitted: number;
+};
+
+export const EMPTY_RECEIPTS: ReceiptView = { latest: [], frozen: null, pinned: null, omitted: 0 };
+
+function missedBetween(previous: McpActivity[], current: McpActivity[]) {
+  if (!previous.length || !current.length || previous[0].sessionId !== current[0].sessionId) return 0;
+  return Math.max(0,current[current.length - 1].sequence - previous[0].sequence - 1);
+}
+
+export function receiveReceipts(view: ReceiptView, current: McpActivity[]) {
+  if (!current.length) return EMPTY_RECEIPTS;
+  const head = current[0], last = view.latest[0];
+  if (!last || head.sessionId !== last.sessionId) return { ...EMPTY_RECEIPTS, latest: current };
+  if (head.sequence <= last.sequence) return view;
+  const omitted = view.frozen ? view.omitted : missedBetween(view.latest,current) || view.omitted;
+  return { ...view, latest: current, omitted };
+}
+
+export function toggleReceiptFollow(view: ReceiptView) {
+  if (!view.latest.length) return view;
+  if (!view.frozen) return { ...view, frozen: view.latest, omitted: 0 };
+  return { ...view, frozen: null, omitted: missedBetween(view.frozen,view.latest) };
+}
