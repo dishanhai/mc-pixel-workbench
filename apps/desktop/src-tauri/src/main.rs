@@ -16,7 +16,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use texture_core::{
     summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
-    PaletteScope, PaletteSnapshot, PaletteStore, PaletteSummary, PixelEdit, Snapshot, Workspace,
+    PaletteScope, PaletteSnapshot, PaletteStore, PaletteSummary, PixelEdit, Snapshot,
+    TimelineAction, Workspace,
 };
 use texture_link::{workspace_key, DesktopServer, LinkError, Method, Request};
 
@@ -343,6 +344,69 @@ async fn save_texture(
     write_snapshot(&app, &state, true, |workspace| {
         workspace.save(&asset_id, expected_revision)
     })
+}
+
+#[tauri::command]
+async fn edit_timeline(
+    app: AppHandle,
+    state: State<'_, Store>,
+    asset_id: String,
+    expected_revision: u64,
+    action: TimelineAction,
+) -> Cmd<Snapshot> {
+    write_snapshot(&app, &state, false, |ws| {
+        ws.edit_timeline(&asset_id, expected_revision, action)
+    })
+}
+
+#[tauri::command]
+async fn save_timeline(
+    app: AppHandle,
+    state: State<'_, Store>,
+    asset_id: String,
+    expected_revision: u64,
+) -> Cmd<Snapshot> {
+    // This is not a pixel save and must not mark an MCP pixel proposal as saved.
+    write_snapshot(&app, &state, false, |ws| {
+        ws.save_timeline(&asset_id, expected_revision)
+    })
+}
+
+#[tauri::command]
+async fn preview_append_frame(
+    state: State<'_, Store>,
+    asset_id: String,
+    expected_revision: u64,
+    at: usize,
+) -> Cmd<Snapshot> {
+    with_session(&state, |session| {
+        Ok(session
+            .workspace
+            .preview_append_frame(&asset_id, expected_revision, at)?)
+    })
+}
+
+#[tauri::command]
+async fn save_appended_copy(
+    app: AppHandle,
+    state: State<'_, Store>,
+    asset_id: String,
+    expected_revision: u64,
+    at: usize,
+    file_name: String,
+    new_frame: Vec<PixelEdit>,
+) -> Cmd<AssetSummary> {
+    let result = with_session(&state, |session| {
+        Ok(session.workspace.save_appended_copy(
+            &asset_id,
+            expected_revision,
+            at,
+            &file_name,
+            &new_frame,
+        )?)
+    })?;
+    notify(&app);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -674,6 +738,10 @@ fn main() {
             reload_texture,
             save_texture,
             diff_texture,
+            edit_timeline,
+            save_timeline,
+            preview_append_frame,
+            save_appended_copy,
             texture_palette,
             read_project_palette,
             update_project_palette,

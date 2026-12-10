@@ -368,6 +368,26 @@ impl State {
                         "backend": "source_sheet", "inGame": false, "kind": "source_frame",
                         "step": step, "sourceFrame": frame.index, "startTick": start_tick, "durationTicks": frame.time
                     });
+                    result["preview"]["timingSource"] =
+                        json!(if viewed.timeline.as_ref().is_some_and(|t| t.dirty) {
+                            "draft"
+                        } else {
+                            "saved"
+                        });
+                    result["preview"]["pixelSource"] = json!(if candidate.is_some() {
+                        "proposal"
+                    } else if viewed.dirty {
+                        "draft"
+                    } else {
+                        "saved"
+                    });
+                    result["preview"]["explicitDurationTicks"] = json!(
+                        viewed.timeline.as_ref().and_then(|t| t
+                            .overrides
+                            .get(step)
+                            .copied()
+                            .flatten())
+                    );
                     result["region"] = json!(&region);
                     result["images"] = json!(["source_frame_region"]);
                     images.push(preview::image(viewed, region)?);

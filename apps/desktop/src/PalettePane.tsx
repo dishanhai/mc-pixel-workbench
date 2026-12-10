@@ -3,7 +3,7 @@ import type { KeyboardEvent } from "react";
 import { api, normalizeFailure } from "./api.ts";
 import type { PaletteAction, PaletteSummary, Project, ProjectPalette, RGBA, Snapshot } from "./api.ts";
 import {
-  moveId, PALETTE_PAGE_SIZE, paletteContext, paletteQueryKey, paletteScope,
+  moveId, PALETTE_PAGE_SIZE, paletteContext, paletteQueryKey,
   parseHex, pickHit, retainSwatchOrder, rgbaHex,
 } from "./palette-state.ts";
 import { Icon } from "./icons.tsx";
@@ -79,8 +79,8 @@ function SwatchGrid({ items, label, selected, disabled, alphaWritable, focus, on
   </div>;
 }
 
-export function PalettePane({ project, doc, step, color, defaults, recent, visible, busy, onPick }: {
-  project: Project; doc: Snapshot | null; step: number; color: RGBA; defaults: RGBA[]; recent: string[];
+export function PalettePane({ project, doc, source, color, defaults, recent, visible, busy, onPick }: {
+  project: Project; doc: Snapshot | null; source: number; color: RGBA; defaults: RGBA[]; recent: string[];
   visible: boolean; busy: boolean; onPick: (rgba: RGBA) => void;
 }) {
   const [tab, setTab] = useState<Tab>(project.projectPalette ? "project" : "texture");
@@ -106,7 +106,7 @@ export function PalettePane({ project, doc, step, color, defaults, recent, visib
   const selectedGroup = saved?.groups.find(group => group.id === groupId) ?? saved?.groups[0];
   const selectedSwatch = selectedGroup?.swatches.find(swatch => swatch.rgba === hex);
   const showSheet = !!doc && sheetAsset === doc.assetId;
-  const scope = paletteScope(doc?.animation ?? null, step, showSheet);
+  const scope = doc?.animation && source >= 0 && !showSheet ? { kind: "frame" as const, frameIndex: source } : { kind: "source_sheet" as const };
   const context = doc ? paletteContext(project.sessionId, doc.assetId, scope) : "";
   const offset = paging.context === context ? paging.offset : 0;
   const orderKey = JSON.stringify([context, offset]);
@@ -297,10 +297,10 @@ export function PalettePane({ project, doc, step, color, defaults, recent, visib
 
     {tab === "texture" && <div className="palette-page" aria-label="本图用色内容">
       {!doc ? <p className="quiet small">打开一张材质查看用色。</p> : <>
-        {doc.animation && step >= 0 ? <label className="palette-scope">
+        {doc.animation && source >= 0 ? <label className="palette-scope">
           <select aria-label="统计范围" value={showSheet ? "sheet" : "frame"}
             onChange={event => setSheetAsset(event.currentTarget.value === "sheet" ? doc.assetId : "")}>
-            <option value="frame">当前源帧 {doc.animation.frames[step]?.index}</option>
+            <option value="frame">当前源帧 {source}</option>
             <option value="sheet">整张源图（含未播放帧）</option>
           </select>
         </label> : <p className="palette-caption">{doc.animation ? "整张源图（含未播放帧）" : "整张源图"}</p>}

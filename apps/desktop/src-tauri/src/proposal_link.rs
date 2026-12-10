@@ -734,6 +734,23 @@ impl Inbox {
                         "startTick":animation.frames[..step].iter().map(|f| u64::from(f.time)).sum::<u64>(),
                         "durationTicks":frame.time,
                     });
+                    info["preview"]["timingSource"] =
+                        json!(if viewed.timeline.as_ref().is_some_and(|t| t.dirty) {
+                            "draft"
+                        } else {
+                            "saved"
+                        });
+                    info["preview"]["pixelSource"] = json!(if candidate.is_some() {
+                        "proposal"
+                    } else if viewed.dirty {
+                        "draft"
+                    } else {
+                        "saved"
+                    });
+                    info["preview"]["explicitDurationTicks"] = json!(viewed
+                        .timeline
+                        .as_ref()
+                        .and_then(|t| t.overrides.get(step).copied().flatten()));
                     info["region"] = json!(region);
                     info["images"] = json!(["source_frame_region"]);
                     images.push(image(viewed, region)?);

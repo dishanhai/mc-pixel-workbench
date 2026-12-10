@@ -227,6 +227,9 @@ fn handshake_list_and_preview_with_no_disk_side_effects() {
     assert_eq!(timeline["sourceFrame"], 1);
     assert_eq!(timeline["startTick"], 5);
     assert_eq!(timeline["durationTicks"], 3);
+    assert_eq!(timeline["timingSource"], "saved");
+    assert_eq!(timeline["pixelSource"], "saved");
+    assert!(timeline["explicitDurationTicks"].is_null());
     assert_eq!(animation["content"][1]["mimeType"], "image/png");
     let proposal = client.proposal(&id, 0, 0, 2);
     pack.original();
@@ -552,6 +555,7 @@ fn palette_color_budget_fails_without_incomplete_totals() {
         dirty: false,
         animation: None,
         animation_error: None,
+        timeline: None,
         can_undo: false,
         can_redo: false,
     };

@@ -5,6 +5,7 @@ mod audit;
 mod palette;
 mod png_io;
 mod project_palette;
+mod timeline;
 mod workspace;
 
 pub use audit::audit_snapshot;
@@ -16,6 +17,7 @@ pub use project_palette::{
     PaletteAction, PaletteCommit, PaletteGroup, PaletteSnapshot, PaletteStore, PaletteSwatch,
     ProjectPalette,
 };
+pub use timeline::{TimelineAction, TimelineView};
 pub use workspace::Workspace;
 
 use serde::{Deserialize, Serialize};
@@ -125,6 +127,8 @@ pub struct Snapshot {
     pub dirty: bool,
     pub animation: Option<Animation>,
     pub animation_error: Option<String>,
+    #[serde(default)]
+    pub timeline: Option<TimelineView>,
     pub can_undo: bool,
     pub can_redo: bool,
 }

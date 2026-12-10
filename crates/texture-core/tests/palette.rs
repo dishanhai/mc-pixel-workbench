@@ -162,6 +162,7 @@ fn plain(width: u32, height: u32, rgba: Vec<u8>) -> Snapshot {
         rgba,
         animation: None,
         animation_error: None,
+        timeline: None,
         can_undo: false,
         can_redo: false,
         writable: true,

@@ -235,3 +235,17 @@ dialog p { margin: 8px 0 13px; line-height: 1.65; color: #c1cbbf; }
 @media (prefers-reduced-motion: reduce) {
   *,*::before,*::after { transition-duration: 0s !important; }
 }
+
+.animation-editor { max-height: min(38vh, 285px); overflow: auto; }
+.animation-editor .frame-cell { position: relative; flex: 0 0 auto; }
+.animation-editor .frame { padding-right: 23px; }
+.frame-grip { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); cursor: grab; color: #a3aa9f; }
+.timeline-tools, .copy-edit { display: flex; flex-wrap: wrap; gap: 5px 7px; align-items: center; }
+.timeline-tools { padding: 4px 0; }
+.timeline-tools label, .timeline-caption { font-size: 12px; }
+.timeline-tools input, .copy-edit input { color: inherit; background: #1c211f; border: 1px solid #48534c; border-radius: 4px; padding: 4px 5px; }
+.timeline-tools input { width: 8ch; }
+.timeline-draft, .copy-edit strong { color: #f2c982; font-size: 12px; }
+.copy-edit { padding: 8px 12px; border-bottom: 1px solid #48534c; }
+.copy-edit span { font-size: 12px; }
+.timeline-scrub { display: block; width: 100%; margin: 7px 0; accent-color: #f2c982; }

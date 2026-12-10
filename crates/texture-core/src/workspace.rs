@@ -9,6 +9,8 @@ use crate::{
     animation, audit, png_io, AssetSummary, Diff, Error, Finding, PixelEdit, Rect, Result, Snapshot,
 };
 
+use crate::timeline::{Timeline, TimelineAction};
+
 const LOCK_NAME: &str = ".mc-pixel-workspace.lock";
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
 const MAX_OPEN: usize = 32;
@@ -34,6 +36,7 @@ struct Document {
     initial_png: Vec<u8>,
     initial_metadata: Option<Vec<u8>>,
     saved_pixels: Vec<u8>,
+    timeline: Option<Timeline>,
     undo: VecDeque<Vec<Delta>>,
     redo: Vec<Vec<Delta>>,
 }
@@ -145,15 +148,18 @@ pub(crate) fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_metadata(root: &Path, relative: &Path) -> Result<Option<Vec<u8>>> {
+fn metadata_relative(relative: &Path) -> PathBuf {
     // Append to the actual filename without changing its extension.
     let mut name = relative
         .file_name()
         .expect("validated relative path")
         .to_os_string();
     name.push(".mcmeta");
-    let metadata = relative.with_file_name(name);
-    match existing_file(root, &metadata) {
+    relative.with_file_name(name)
+}
+
+fn read_metadata(root: &Path, relative: &Path) -> Result<Option<Vec<u8>>> {
+    match existing_file(root, &metadata_relative(relative)) {
         Ok(path) => read_limited(&path, MAX_METADATA_BYTES).map(Some),
         Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -255,7 +261,10 @@ impl Workspace {
         } else {
             let evict = if self.documents.len() == MAX_OPEN {
                 let index = self.recent.iter().enumerate()
-                    .filter(|(_, asset)| !self.documents[*asset].current.dirty)
+                    .filter(|(_, asset)| {
+                        let doc = &self.documents[*asset];
+                        !doc.current.dirty && !doc.timeline.as_ref().is_some_and(Timeline::dirty)
+                    })
                     .min_by_key(|(_, asset)| {
                         let doc = &self.documents[*asset];
                         !doc.undo.is_empty() || !doc.redo.is_empty()
@@ -431,6 +440,146 @@ impl Workspace {
         Ok(doc.current.clone())
     }
 
+    pub fn edit_timeline(
+        &mut self,
+        asset_id: &str,
+        expected_revision: u64,
+        action: TimelineAction,
+    ) -> Result<Snapshot> {
+        let id = self.ensure_open(asset_id)?;
+        let doc = self.documents.get_mut(&id).expect("known document");
+        doc.check_revision(expected_revision)?;
+        doc.check_disk(&self.root)?;
+        let append = doc.can_append();
+        let timeline = doc.timeline.as_mut().ok_or_else(no_timeline)?;
+        if let Some(animation) = timeline.edit(action, doc.current.width, doc.current.height)? {
+            doc.current.revision = reserve_revision(&mut self.next_revision)?;
+            doc.current.animation = Some(animation);
+            doc.current.timeline = Some(timeline.view(append));
+        }
+        Ok(doc.current.clone())
+    }
+
+    pub fn save_timeline(&mut self, asset_id: &str, expected_revision: u64) -> Result<Snapshot> {
+        let id = self.ensure_open(asset_id)?;
+        let doc = self.documents.get_mut(&id).expect("known document");
+        doc.check_revision(expected_revision)?;
+        doc.check_disk(&self.root)?;
+        let timeline = doc.timeline.as_ref().ok_or_else(no_timeline)?;
+        if !timeline.dirty() {
+            return Ok(doc.current.clone());
+        }
+        let relative = metadata_relative(&asset_relative(&id)?);
+        let sidecar = existing_file(&self.root, &relative)?;
+        let (bytes, animation) = timeline.save_bytes(doc.current.width, doc.current.height)?;
+        let temp = stage(
+            sidecar.parent().expect("validated path"),
+            &bytes,
+            MAX_METADATA_BYTES,
+        )?;
+        doc.check_disk(&self.root)?;
+        if existing_file(&self.root, &relative)? != sidecar {
+            return Err(Error::ExternalChange);
+        }
+        temp.persist(sidecar).map_err(|err| err.error)?;
+        doc.initial_metadata = Some(bytes);
+        let append = doc.can_append();
+        let timeline = doc.timeline.as_mut().expect("validated timeline");
+        timeline.save_baseline(animation);
+        doc.current.timeline = Some(timeline.view(append));
+        Ok(doc.current.clone())
+    }
+
+    /// Copy the current canvas and sequence to a preview with one new transparent tile.
+    /// The new frame can be edited in the desktop before committing the pair.
+    pub fn preview_append_frame(
+        &mut self,
+        asset_id: &str,
+        expected_revision: u64,
+        at: usize,
+    ) -> Result<Snapshot> {
+        let id = self.ensure_open(asset_id)?;
+        let doc = &self.documents[&id];
+        doc.check_revision(expected_revision)?;
+        doc.check_disk(&self.root)?;
+        let (snapshot, _) = doc.append_frame(at)?;
+        Ok(snapshot)
+    }
+
+    /// Destination is a new sibling PNG. This never overwrites either output or the source.
+    pub fn save_appended_copy(
+        &mut self,
+        asset_id: &str,
+        expected_revision: u64,
+        at: usize,
+        file_name: &str,
+        new_frame: &[PixelEdit],
+    ) -> Result<AssetSummary> {
+        let id = self.ensure_open(asset_id)?;
+        let doc = &self.documents[&id];
+        doc.check_revision(expected_revision)?;
+        let source = doc.check_disk(&self.root)?;
+        let parent = source.parent().expect("validated path");
+        let name = asset_relative(file_name)?;
+        if name.components().count() != 1 || file_name.starts_with('.') {
+            return Err(Error::InvalidAsset(
+                "Choose a new PNG filename in the same folder.".into(),
+            ));
+        }
+        let path = parent.join(&name);
+        let sidecar = parent.join(metadata_relative(&name));
+        let (mut copy, meta) = doc.append_frame(at)?;
+        if new_frame.len() > MAX_CHANGES {
+            return Err(Error::Limit(
+                "Too many changed texels in the new frame.".into(),
+            ));
+        }
+        for edit in new_frame {
+            if edit.x >= copy.width || !(doc.current.height..copy.height).contains(&edit.y) {
+                return Err(Error::InvalidEdit(
+                    "Only the new source frame can be changed before saving the copy.".into(),
+                ));
+            }
+            let offset = ((edit.y * copy.width + edit.x) * 4) as usize;
+            copy.rgba[offset..offset + 4].copy_from_slice(&edit.rgba);
+        }
+        let png = png_io::encode_saved(&copy, doc.format.as_ref().expect("editable RGBA"))?;
+        let decoded = png_io::decode(&png)?;
+        if (decoded.width, decoded.height) != (copy.width, copy.height) || decoded.rgba != copy.rgba
+        {
+            return Err(Error::InvalidEdit(
+                "The new texture did not round-trip losslessly.".into(),
+            ));
+        }
+        let new_id = file_relative(&self.root, &path)?;
+        let png_temp = stage(parent, &png, png_io::MAX_PNG_BYTES)?;
+        let meta_temp = stage(parent, &meta, MAX_METADATA_BYTES)?;
+        if doc.check_disk(&self.root)? != source {
+            return Err(Error::ExternalChange);
+        }
+        // Publish the metadata first so the workbench never advertises a PNG without its timing.
+        // If the second no-clobber publish fails, retract only the sidecar we just created.
+        let added_meta = meta_temp
+            .persist_noclobber(&sidecar)
+            .map_err(|err| err.error)?;
+        drop(added_meta);
+        if let Err(error) = png_temp.persist_noclobber(&path) {
+            if existing_file(&self.root, &metadata_relative(&asset_relative(&new_id)?))
+                .and_then(|p| read_limited(&p, MAX_METADATA_BYTES))
+                .ok()
+                .as_deref()
+                == Some(&meta)
+            {
+                fs::remove_file(&sidecar)?;
+            }
+            return Err(error.error.into());
+        }
+        Ok(AssetSummary {
+            asset_id: new_id,
+            size_bytes: png.len() as u64,
+        })
+    }
+
     pub fn audit(&mut self, asset_id: Option<&str>) -> Result<Vec<Finding>> {
         let requested = asset_id.map(|id| self.ensure_open(id)).transpose()?;
         audit::workspace(self, requested.as_deref())
@@ -449,6 +598,20 @@ impl Workspace {
         let doc = Document::load(&self.root, id.to_owned(), 0)?;
         Ok((doc.current, doc.initial_png, false))
     }
+}
+
+fn stage(parent: &Path, bytes: &[u8], max: u64) -> Result<tempfile::NamedTempFile> {
+    if bytes.len() as u64 > max {
+        return Err(Error::Limit(format!("File exceeds the {max}-byte limit.")));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+fn no_timeline() -> Error {
+    Error::ReadOnly("No valid animation metadata to edit.".into())
 }
 
 fn reserve_revision(next: &mut u64) -> Result<u64> {
@@ -477,6 +640,19 @@ impl Document {
             .as_ref()
             .is_some_and(|format| format.has_alpha());
         let saved_pixels = decoded.rgba.clone();
+        let timeline = animation
+            .as_ref()
+            .zip(initial_metadata.as_deref())
+            .map(|(saved, meta)| Timeline::load(meta, saved.clone()))
+            .transpose()?;
+        let timeline_view = timeline.as_ref().map(|timeline| {
+            timeline.view(
+                alpha_writable
+                    && animation
+                        .as_ref()
+                        .is_some_and(|a| a.frame_width == decoded.width),
+            )
+        });
         let current = Snapshot {
             asset_id: id,
             revision,
@@ -490,6 +666,7 @@ impl Document {
             dirty: false,
             animation,
             animation_error,
+            timeline: timeline_view,
             can_undo: false,
             can_redo: false,
         };
@@ -499,9 +676,45 @@ impl Document {
             initial_png,
             initial_metadata,
             saved_pixels,
+            timeline,
             undo: VecDeque::new(),
             redo: Vec::new(),
         })
+    }
+
+    fn can_append(&self) -> bool {
+        self.current.alpha_writable
+            && self
+                .current
+                .animation
+                .as_ref()
+                .is_some_and(|a| a.frame_width == self.current.width)
+    }
+
+    fn append_frame(&self, at: usize) -> Result<(Snapshot, Vec<u8>)> {
+        if !self.can_append() {
+            return Err(Error::ReadOnly(
+                "Adding source frames requires a single-column writable RGBA8 PNG.".into(),
+            ));
+        }
+        let mut copy = self.current.clone();
+        copy.height += copy
+            .animation
+            .as_ref()
+            .expect("validated animation")
+            .frame_height;
+        copy.rgba
+            .resize(png_io::rgba_len(copy.width, copy.height)?, 0);
+        let (meta, animation) = self
+            .timeline
+            .as_ref()
+            .ok_or_else(no_timeline)?
+            .append_bytes(copy.width, copy.height, at)?;
+        copy.animation = Some(animation);
+        copy.timeline = None;
+        copy.can_undo = false;
+        copy.can_redo = false;
+        Ok((copy, meta))
     }
 
     fn check_revision(&self, expected: u64) -> Result<()> {

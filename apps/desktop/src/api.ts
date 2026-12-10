@@ -10,6 +10,20 @@ export type Animation = {
   frames: { index: number; time: number }[];
   interpolate: boolean;
 };
+export type Timeline = {
+  saved: Animation;
+  stepKeys: number[];
+  overrides: (number | null)[];
+  defaultTicks: number;
+  dirty: boolean;
+  canAppend: boolean;
+};
+export type TimelineAction =
+  | { kind: "time"; step: number; ticks: number | null }
+  | { kind: "move"; step: number; to: number }
+  | { kind: "duplicate" | "remove"; step: number }
+  | { kind: "insert"; at: number; source: number }
+  | { kind: "reset" };
 export type Snapshot = {
   assetId: string;
   revision: number;
@@ -24,6 +38,7 @@ export type Snapshot = {
   canRedo: boolean;
   animation: Animation | null;
   animationError: string | null;
+  timeline?: Timeline | null;
 };
 export type Project = {
   name: string;
@@ -97,6 +112,12 @@ export const api = {
   redo: (doc: Snapshot) => invoke<Snapshot>("redo_texture", args(doc)),
   reload: (doc: Snapshot) => invoke<Snapshot>("reload_texture", args(doc)),
   save: (doc: Snapshot) => invoke<Snapshot>("save_texture", args(doc)),
+  editTimeline: (doc: Snapshot, action: TimelineAction) =>
+    invoke<Snapshot>("edit_timeline", { ...args(doc), action }),
+  saveTimeline: (doc: Snapshot) => invoke<Snapshot>("save_timeline", args(doc)),
+  previewAppend: (doc: Snapshot, at: number) => invoke<Snapshot>("preview_append_frame", { ...args(doc), at }),
+  saveCopy: (doc: Snapshot, at: number, fileName: string, newFrame: PixelEdit[]) =>
+    invoke<Project["assets"][number]>("save_appended_copy", { ...args(doc), at, fileName, newFrame }),
   diff: (assetId: string) => invoke<Diff>("diff_texture", { assetId }),
   texturePalette: (sessionId: number, doc: Snapshot, scope: PaletteScope, offset: number) =>
     invoke<PaletteSummary>("texture_palette", { sessionId, ...args(doc), scope, offset }),
