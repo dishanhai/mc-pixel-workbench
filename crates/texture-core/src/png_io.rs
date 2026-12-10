@@ -26,6 +26,7 @@ pub(crate) struct Decoded {
     pub width: u32,
     pub height: u32,
     pub source_bit_depth: u8,
+    pub exact_rgb8: bool,
     pub rgba: Vec<u8>,
     pub format: Option<Format>,
     pub read_only_reason: Option<String>,
@@ -93,12 +94,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded> {
     let len = rgba_len(width, height)?;
     let color = info.color_type;
     let source_bit_depth = info.bit_depth as u8;
+    let exact_rgb8 = info.bit_depth == BitDepth::Eight
+        && matches!(color, ColorType::Rgb | ColorType::Rgba);
     let format = metadata
-        .filter(|_| {
-            info.bit_depth == BitDepth::Eight
-                && matches!(color, ColorType::Rgb | ColorType::Rgba)
-                && !info.interlaced
-        })
+        .filter(|_| exact_rgb8 && !info.interlaced)
         .map(|metadata| Format { color, metadata });
 
     let mut decoded = vec![
@@ -138,6 +137,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded> {
         width,
         height,
         source_bit_depth,
+        exact_rgb8,
         rgba,
         format,
         read_only_reason,

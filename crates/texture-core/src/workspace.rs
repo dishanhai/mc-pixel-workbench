@@ -11,6 +11,9 @@ use crate::{
 
 use crate::timeline::{Timeline, TimelineAction};
 
+mod connected;
+pub use connected::{ConnectedPattern, ConnectedPreview};
+
 const LOCK_NAME: &str = ".mc-pixel-workspace.lock";
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
 const MAX_OPEN: usize = 32;
@@ -33,6 +36,7 @@ pub struct Workspace {
 struct Document {
     current: Snapshot,
     format: Option<png_io::Format>,
+    exact_rgb8: bool,
     initial_png: Vec<u8>,
     initial_metadata: Option<Vec<u8>>,
     saved_pixels: Vec<u8>,
@@ -248,6 +252,10 @@ impl Workspace {
     }
 
     fn ensure_open(&mut self, asset_id: &str) -> Result<String> {
+        self.ensure_open_preserving(asset_id, None)
+    }
+
+    fn ensure_open_preserving(&mut self, asset_id: &str, keep: Option<&str>) -> Result<String> {
         let relative = asset_relative(asset_id)?;
         let id = if self.documents.contains_key(asset_id) {
             asset_id.to_owned()
@@ -263,7 +271,7 @@ impl Workspace {
                 let index = self.recent.iter().enumerate()
                     .filter(|(_, asset)| {
                         let doc = &self.documents[*asset];
-                        !doc.current.dirty && !doc.timeline.as_ref().is_some_and(Timeline::dirty)
+                        keep != Some(asset.as_str()) && !doc.current.dirty && !doc.timeline.as_ref().is_some_and(Timeline::dirty)
                     })
                     .min_by_key(|(_, asset)| {
                         let doc = &self.documents[*asset];
@@ -271,7 +279,7 @@ impl Workspace {
                     })
                     .map(|(index, _)| index)
                     .ok_or_else(|| Error::Limit(format!(
-                        "All {MAX_OPEN} cached textures have unsaved changes. Save or undo a draft to open another."
+                        "No cached texture is available for eviction ({MAX_OPEN} slots). Save or undo a draft to open another."
                     )))?;
                 Some(index)
             } else {
@@ -862,6 +870,7 @@ impl Document {
         Ok(Self {
             current,
             format: decoded.format,
+            exact_rgb8: decoded.exact_rgb8,
             initial_png,
             initial_metadata,
             saved_pixels,

@@ -8,6 +8,7 @@ import { PixelCanvas, PreviewTile } from "./PixelCanvas.tsx";
 import type { Tool } from "./PixelCanvas.tsx";
 import { cssRgb, fitFrame } from "./pixels.ts";
 import { McpDock } from "./McpDock.tsx";
+import { ConnectedPane } from "./ConnectedPane.tsx";
 import { candidatePreview, stepForEdit } from "./mcp-preview.ts";
 import { PalettePane } from "./PalettePane.tsx";
 import { TimelinePane } from "./TimelinePane.tsx";
@@ -685,6 +686,8 @@ export function App() {
 
       <aside className="inspector" aria-label="材质检查器">
         <div className="panel-title"><span className="kicker">02 / INSPECT</span><h2>检查器</h2></div>
+        {native && project && doc && !copy && !imageDraft && <ConnectedPane key={project.sessionId+":"+doc.assetId} sessionId={project.sessionId}
+          assetId={doc.assetId} revision={doc.revision} visible={wideInspector || inspect} busy={Boolean(busy)} onOpen={openAsset}/>}
         {project && !copy && !imageDraft && <PalettePane key={String(project.sessionId) + ":" + project.projectPalette} project={project}
           doc={doc} source={source} color={color} defaults={palette} recent={recent} visible={wideInspector || inspect}
           busy={Boolean(busy)} onPick={value => {

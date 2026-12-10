@@ -205,5 +205,37 @@ try{
   assert.equal((await tool("inspect_asset",{assetId})).assetId,assetId);
   console.log(JSON.stringify({status:"PASS",phase:"3.3 native MCP",proposed,draftReceipt,saved}));
  }
+ const ctmOption=process.argv.find(arg=>arg.startsWith("--ctm-root="));
+ if (ctmOption) {
+  const ctmRoot=resolve(ctmOption.slice("--ctm-root=".length));
+  const basePath=join(ctmRoot,"assets/gtceu/textures/block/casings/transparent/cleanroom_glass.png");
+  const atlasPath=basePath.replace(/\.png$/,"_ctm.png");
+  const sourcePaths=[basePath,basePath+".mcmeta",atlasPath];
+  const before=await Promise.all(sourcePaths.map(path=>readFile(path)));
+  await wait(()=>click("打开 PNG"));
+  await ownPicker(basePath,1148);
+  await wait(()=>read('document.querySelector(".view-label")?.textContent.includes("16 × 16")'));
+  await wait(()=>read('document.querySelector(".file-title")?.textContent.includes("cleanroom_glass")'));
+  await send("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false});
+  await wait(()=>read('innerWidth===1280'));
+  if(await read('getComputedStyle(document.querySelector(".inspector")).display==="none"')) await click("查看检查器");
+  await wait(()=>read('(()=>{const s=[...document.querySelectorAll("summary")].find(e=>e.textContent.trim()==="连接材质预览"); if(!s)return false;s.click();return true;})()'));
+  const canvasSelector='canvas[aria-label="3×3 连接材质预览"]';
+  const canvas=JSON.stringify(canvasSelector);
+  const edge=await wait(()=>read('(()=>{const c=document.querySelector('+canvas+');if(!c)return false;c.scrollIntoView({block:"center"});const r=c.getBoundingClientRect();return r.width?{x:r.left+32*r.width/48,y:r.top+20.5*r.height/48}:false;})()')).catch(async error=>{
+   console.log(await read('({text:document.querySelector(".ctm-pane")?.innerText,width:innerWidth})'));
+   throw error;
+  });
+  for(const type of ["mousePressed","mouseReleased"]) await send("Input.dispatchMouseEvent",{type,...edge,button:"left",clickCount:1});
+  const seam=await wait(()=>read('document.querySelector(\'[aria-label="接缝来源"]\')?.textContent'));
+  assert.match(seam,/15\s*[,，]\s*4/);
+  assert.match(seam,/0\s*[,，]\s*4/);
+  await writeFile(join(dir,"ctm-wall.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+  await wait(()=>click("内角"));
+  await wait(()=>read('Boolean(document.querySelector('+canvas+'))'));
+  await writeFile(join(dir,"ctm-inner.png"),Buffer.from((await send("Page.captureScreenshot",{format:"png"})).data,"base64"));
+  assert.deepEqual(await Promise.all(sourcePaths.map(path=>readFile(path))),before);
+  console.log(JSON.stringify({status:"PASS",phase:"3.4 native CTM",dir,checks:["actual GTCEu base and LDLib atlas","shared-edge atlas coordinates verified","explicit preview and inner corner","source PNG and sidecar unchanged"]}));
+ }
  console.log(JSON.stringify({status:"PASS",dir,checks:["native save picker","new 16x16 draft","alpha 128 pencil","selection preview/apply","undo/redo","PNG reopened exact","no sidecar"]}));
 }finally{cli?.kill();ws?.close();app.kill();}

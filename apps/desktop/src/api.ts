@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import type { Connected, Pattern } from "./connected.ts";
 
 export type RGBA = [number, number, number, number];
 export type Point = { x: number; y: number };
@@ -111,6 +112,8 @@ export function normalizeFailure(value: unknown): Failure {
 const args = ({ assetId, revision }: Snapshot) => ({ assetId, expectedRevision: revision });
 
 export const api = {
+  connectedPreview: (sessionId:number, assetId:string, expectedRevision:number, pattern:Pattern) =>
+    invoke<Connected>("connected_preview",{sessionId,assetId,expectedRevision,pattern}),
   pickWorkspace: () => invoke<Project | null>("pick_workspace"),
   pickTexture: () => invoke<{ project: Project; snapshot: Snapshot } | null>("pick_texture"),
   closeWorkspace: () => invoke<void>("close_workspace"),

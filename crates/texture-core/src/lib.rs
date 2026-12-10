@@ -18,7 +18,7 @@ pub use project_palette::{
     ProjectPalette,
 };
 pub use timeline::{TimelineAction, TimelineView};
-pub use workspace::{import_texture_files, publish_new_png, Workspace};
+pub use workspace::{import_texture_files, publish_new_png, ConnectedPattern, ConnectedPreview, Workspace};
 
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
@@ -37,6 +37,9 @@ pub enum Error {
     InvalidPalette(String),
     ReadOnly(String),
     InvalidEdit(String),
+    UnsupportedConnection(String),
+    InvalidConnection(String),
+    MissingConnectionAtlas(String),
     Limit(String),
 }
 
@@ -53,6 +56,9 @@ impl Error {
             Self::InvalidPalette(_) => "INVALID_PALETTE",
             Self::ReadOnly(_) => "READ_ONLY",
             Self::InvalidEdit(_) => "INVALID_EDIT",
+            Self::UnsupportedConnection(_) => "CTM_UNSUPPORTED",
+            Self::InvalidConnection(_) => "CTM_INVALID",
+            Self::MissingConnectionAtlas(_) => "CTM_ATLAS_MISSING",
             Self::Limit(_) => "LIMIT_EXCEEDED",
         }
     }
@@ -67,6 +73,9 @@ impl fmt::Display for Error {
             | Self::InvalidPalette(s)
             | Self::ReadOnly(s)
             | Self::InvalidEdit(s)
+            | Self::UnsupportedConnection(s)
+            | Self::InvalidConnection(s)
+            | Self::MissingConnectionAtlas(s)
             | Self::Limit(s) => f.write_str(s),
             Self::Busy => {
                 f.write_str("This workspace is already open in another workbench session.")

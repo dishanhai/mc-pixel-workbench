@@ -17,7 +17,7 @@ use tauri_plugin_dialog::DialogExt;
 use texture_core::{
     import_texture_files, publish_new_png, summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
     PaletteScope, PaletteSnapshot, PaletteStore, PaletteSummary, PixelEdit, Snapshot,
-    TimelineAction, Workspace,
+    TimelineAction, Workspace, ConnectedPattern, ConnectedPreview,
 };
 use texture_link::{workspace_key, DesktopServer, LinkError, Method, Request};
 
@@ -25,6 +25,17 @@ use proposal_link::{Inbox, Proposal};
 
 const INBOX_EVENT: &str = "mcp-inbox-changed";
 const PALETTE_PAGE_SIZE: usize = 64;
+
+#[tauri::command]
+async fn connected_preview(
+    state: State<'_, Store>, session_id: u64, asset_id: String,
+    expected_revision: u64, pattern: ConnectedPattern,
+) -> Cmd<ConnectedPreview> {
+    with_session(&state, |session| {
+        require_session(session, session_id)?;
+        Ok(session.workspace.connected_preview(&asset_id, expected_revision, pattern)?)
+    })
+}
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize)]
@@ -833,6 +844,7 @@ fn main() {
             read_project_palette,
             update_project_palette,
             mcp_state,
+            connected_preview,
             set_mcp_enabled,
             mcp_proposal,
             apply_mcp_proposal,
