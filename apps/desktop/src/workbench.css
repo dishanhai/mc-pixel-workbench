@@ -119,6 +119,14 @@ kbd,.mono,.kicker { font-family: var(--mono); font-variant-numeric: tabular-nums
 .frame b { font-size: 11px; font-weight: 700; }
 .frame small { font-size: 9px; color: var(--muted); }
 .preview-box { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 2px; overflow: hidden; background: #343d35; }
+.precision-bar { flex: none; display: grid; gap: 6px; padding: 8px 11px; border-bottom: 1px solid var(--hair); background: #202821; }
+.precision-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px; }
+.precision-row label, .draft-alpha { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 12px; }
+.precision-row input[type=number], .precision-row select, .draft-alpha input { background: #181e1a; color: inherit; border: 1px solid #535e54; border-radius: 4px; padding: 3px 4px; }
+.precision-row input[type=number], .draft-alpha input { width: 5ch; box-sizing: content-box; }
+.precision-bar small { color: #d0dcd0; }
+.pixel-canvas.is-select { cursor: crosshair; }
+dialog .precision-row + .precision-row { margin-top: 12px; }
 .inspect-pane { padding: 10px 12px 11px; border-top: 1px solid var(--hair); }
 .pane-label { display: flex; justify-content: space-between; align-items: center; gap: 5px; min-height: 25px; margin-bottom: 6px; }
 .pane-label h3 { font-size: 12px; letter-spacing: .02em; }

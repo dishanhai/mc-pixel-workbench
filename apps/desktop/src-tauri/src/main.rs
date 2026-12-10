@@ -15,7 +15,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use texture_core::{
-    summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
+    publish_new_png, summarize_palette, AssetSummary, Diff, Error as CoreError, PaletteAction, PaletteCommit,
     PaletteScope, PaletteSnapshot, PaletteStore, PaletteSummary, PixelEdit, Snapshot,
     TimelineAction, Workspace,
 };
@@ -224,10 +224,15 @@ async fn pick_texture(app: AppHandle, state: State<'_, Store>) -> Cmd<Option<Ope
     else {
         return Ok(None);
     };
-    let path = canonical(
-        path.into_path()
-            .map_err(|error| Failure::new("INVALID_ASSET", error.to_string()))?,
-    )?;
+    let path = canonical(dialog_path(path)?)?;
+    open_picked_texture(&app, &state, path).map(Some)
+}
+
+fn dialog_path(path: tauri_plugin_dialog::FilePath) -> Cmd<PathBuf> {
+    path.into_path().map_err(|error| Failure::new("INVALID_ASSET", error.to_string()))
+}
+
+fn open_picked_texture(app: &AppHandle, state: &Store, path: PathBuf) -> Cmd<OpenTexture> {
     let mut state = state_lock(&state)?;
     if let Some(current) = state.session.as_mut() {
         if let Ok(relative) = path.strip_prefix(&current.root) {
@@ -241,7 +246,7 @@ async fn pick_texture(app: AppHandle, state: State<'_, Store>) -> Cmd<Option<Ope
             if linked {
                 notify(&app);
             }
-            return Ok(Some(result));
+            return Ok(result);
         }
     }
     let parent = path
@@ -266,7 +271,36 @@ async fn pick_texture(app: AppHandle, state: State<'_, Store>) -> Cmd<Option<Ope
     state.link_error = None;
     drop(state);
     notify(&app);
-    Ok(Some(result))
+    Ok(result)
+}
+
+#[derive(Serialize)]
+struct NewImageSaved {
+    name: String,
+    opened: Option<OpenTexture>,
+    open_error: Option<String>,
+}
+
+#[tauri::command]
+async fn save_new_image(app: AppHandle, state: State<'_, Store>,
+    width: u32, height: u32, rgba: Vec<u8>) -> Cmd<Option<NewImageSaved>> {
+    let root = state_lock(&state)?.session.as_ref().map(|s| s.root.clone());
+    let mut picker = app.dialog().file().set_title("保存新 PNG").set_file_name("texture.png")
+        .add_filter("PNG", &["png"]);
+    if let Some(root) = &root { picker = picker.set_directory(root); }
+    let Some(path) = picker.blocking_save_file() else { return Ok(None); };
+    let path = dialog_path(path)?;
+    let parent = canonical(path.parent().ok_or_else(|| Failure::new("INVALID_ASSET", "请选择保存目录。"))?.to_path_buf())?;
+    let path = parent.join(path.file_name().ok_or_else(|| Failure::new("INVALID_ASSET", "请选择 PNG 文件名。"))?);
+    publish_new_png(&path, width, height, &rgba)?;
+    let name = path.file_name().expect("published name").to_string_lossy().into_owned();
+    let (opened, open_error) = if root.as_ref().is_none_or(|root| path.starts_with(root)) {
+        match open_picked_texture(&app, &state, path) {
+            Ok(opened) => (Some(opened), None),
+            Err(error) => (None, Some(error.message)),
+        }
+    } else { (None, None) };
+    Ok(Some(NewImageSaved { name, opened, open_error }))
 }
 
 #[tauri::command]
@@ -737,6 +771,7 @@ fn main() {
             redo_texture,
             reload_texture,
             save_texture,
+            save_new_image,
             diff_texture,
             edit_timeline,
             save_timeline,

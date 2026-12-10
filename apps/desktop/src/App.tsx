@@ -13,10 +13,13 @@ import { PalettePane } from "./PalettePane.tsx";
 import { TimelinePane } from "./TimelinePane.tsx";
 import { atTick, sourceRegion, starts } from "./timeline-clock.ts";
 import { nextRecent } from "./palette-state.ts";
+import { editDraft, newImage, stepDraft, validSize } from "./precision.ts";
+import type { ImageDraft } from "./precision.ts";
 
 const tools = [
   { id: "pen", name: "铅笔", key: "B" }, { id: "erase", name: "橡皮", key: "E" },
   { id: "sample", name: "吸管", key: "I" }, { id: "hand", name: "平移", key: "H" },
+  { id: "select", name: "选区", key: "M" },
 ] as const;
 const palette: RGBA[] = [
   [229, 231, 215, 255], [54, 60, 56, 255], [242, 201, 130, 255], [187, 113, 81, 255],
@@ -42,6 +45,9 @@ const EMPTY_MCP: McpState = { enabled: false, listening: false, seenCli: false, 
 
 export function App() {
   const [project, setProject] = useState<Project | null>(null);
+  const [imageDraft, setImageDraft] = useState<ImageDraft | null>(null);
+  const [newSize, setNewSize] = useState<{ w: string; h: string; filled: boolean } | null>(null);
+  const newDialog = useRef<HTMLDialogElement>(null);
   const [doc, setDoc] = useState<Snapshot | null>(null);
   const [baseline, setBaseline] = useState<Snapshot | null>(null);
   const [diff, setDiff] = useState<Diff | null>(null);
@@ -60,7 +66,7 @@ export function App() {
   const [failure, setFailure] = useState<Failure | null>(null);
   const [status, setStatus] = useState("选择文件或工作区开始");
   const [busy, setBusy] = useState("");
-  const [confirm, setConfirm] = useState<"reload" | "exit" | null>(null);
+  const [confirm, setConfirm] = useState<"reload" | "exit" | "discardNew" | null>(null);
   const [inspect, setInspect] = useState(false);
   const [wideInspector, setWideInspector] = useState(() => !matchMedia("(max-width: 790px)").matches);
   const [recent, setRecent] = useState<string[]>([]);
@@ -80,16 +86,19 @@ export function App() {
   const draftBaselines = useRef(new Map<string, Snapshot>());
   const live = useRef({ dirty: false, stroke: false });
   const dialog = useRef<HTMLDialogElement>(null);
-  live.current.dirty = Boolean(draftBaselines.current.size || copy || doc?.dirty || doc?.timeline?.dirty);
+  live.current.dirty = Boolean(draftBaselines.current.size || imageDraft || copy || doc?.dirty || doc?.timeline?.dirty);
 
   const filtered = useMemo(() => {
     const text = query.trim().toLocaleLowerCase();
     return project?.assets.filter(asset => asset.assetId.toLocaleLowerCase().includes(text)) ?? [];
   }, [project, query]);
   const offset = Math.min(page, Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1)) * PAGE_SIZE;
-  const displayedDoc = copy?.doc ?? canvasDoc;
-  const region = displayedDoc ? sourceRegion(displayedDoc.width, displayedDoc.height, displayedDoc.animation,
-    copy && doc?.animation ? doc.height / doc.animation.frameHeight : source) : null;
+  const displayedDoc = imageDraft?.doc ?? copy?.doc ?? canvasDoc;
+  const renderAssetId = imageDraft ? ":new-png" : doc?.assetId;
+  const selectedFrame = copy && doc?.animation ? doc.height / doc.animation.frameHeight : source;
+  const region = useMemo(() => displayedDoc ? sourceRegion(displayedDoc.width, displayedDoc.height,
+    displayedDoc.animation, imageDraft ? -1 : selectedFrame) : null,
+    [displayedDoc?.width, displayedDoc?.height, displayedDoc?.animation, imageDraft !== null, selectedFrame]);
   const draftClock = useMemo(() => doc?.animation ? starts(doc.animation) : [], [doc?.animation]);
   const savedClock = useMemo(() => doc?.timeline ? starts(doc.timeline.saved) : [], [doc?.timeline]);
   const previewStep = atTick(draftClock, tick);
@@ -199,7 +208,7 @@ export function App() {
   };
 
   const openAsset = (assetId: string) => {
-    if (assetId === doc?.assetId || copy) return;
+    if (assetId === doc?.assetId || copy || imageDraft) return;
     void run("打开材质", async () => {
       const next = await api.open(assetId);
       newTexture(next);
@@ -246,9 +255,50 @@ export function App() {
     if (snapshot.revision !== next.revision && edits[0]) setRecent(items => nextRecent(items, edits[0].rgba));
     return next;
   });
-  const undo = () => { if (!copy && !activePreview && doc?.canUndo) void mutate("撤销", api.undo); };
-  const redo = () => { if (!copy && !activePreview && doc?.canRedo) void mutate("重做", api.redo); };
-  const save = () => { if (!copy && !activePreview && doc?.writable && doc.dirty) void mutate("保存文件", api.save, true); };
+  function beginImage() {
+    if (working.current || live.current.stroke || imageDraft || copy) return;
+    setNewSize({ w: "16", h: "16", filled: false });
+  }
+  function createImage(w: number, h: number, filled: boolean) {
+    setImageDraft(newImage(w, h, filled ? color : [0, 0, 0, 0]));
+    setNewSize(null); setTool("pen"); setPlaying(false); setPreviewing(false); setPoint(null);
+    setFailure(null); setStatus("新 PNG 草稿 · 未写入磁盘");
+  }
+  function commitLocal(edits: PixelEdit[], label: string) {
+    if (!imageDraft || working.current) return Promise.resolve(false);
+    try {
+      setImageDraft(editDraft(imageDraft, edits)); setStatus(label + "完成"); setFailure(null);
+      return Promise.resolve(true);
+    } catch (error) {
+      setFailure(normalizeFailure(error));
+      return Promise.resolve(false);
+    }
+  }
+  const undo = () => {
+    if (working.current || live.current.stroke) return;
+    if (imageDraft) setImageDraft(stepDraft(imageDraft, false));
+    else if (!copy && !activePreview && doc?.canUndo) void mutate("撤销", api.undo);
+  };
+  const redo = () => {
+    if (working.current || live.current.stroke) return;
+    if (imageDraft) setImageDraft(stepDraft(imageDraft, true));
+    else if (!copy && !activePreview && doc?.canRedo) void mutate("重做", api.redo);
+  };
+  const save = () => {
+    if (imageDraft) {
+      void run("保存新 PNG", async () => {
+        const saved = await api.saveNew(imageDraft.doc);
+        if (!saved) return;
+        setImageDraft(null);
+        if (saved.opened) {
+          acceptProject(saved.opened.project);
+          newTexture(saved.opened.snapshot);
+        }
+        setStatus("已保存 " + saved.name + (saved.opened ? "" : " · 未切换当前工作区"));
+        if (saved.open_error) setFailure({ code: "OPEN_SAVED", message: "图片已保存，但未能重新打开：" + saved.open_error });
+      });
+    } else if (!copy && !activePreview && doc?.writable && doc.dirty) void mutate("保存文件", api.save, true);
+  };
   const reloadNow = () => {
     if (!doc) return;
     void run("从磁盘重载", async () => {
@@ -387,6 +437,11 @@ export function App() {
   }
 
   useEffect(() => {
+    if (newSize && !newDialog.current?.open) newDialog.current?.showModal();
+    if (!newSize && newDialog.current?.open) newDialog.current.close();
+  }, [newSize !== null]);
+
+  useEffect(() => {
     if (confirm && dialog.current && !dialog.current.open) dialog.current.showModal();
     if (!confirm && dialog.current?.open) dialog.current.close();
   }, [confirm]);
@@ -420,17 +475,18 @@ export function App() {
     const key = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLElement && event.target.closest(".palette-pane,.animation-editor,.copy-edit")) return;
       const editable = event.target instanceof HTMLElement && event.target.closest("input,textarea,[contenteditable]");
-      if (event.isComposing || event.keyCode === 229 || confirm) return;
+      if (event.isComposing || event.keyCode === 229 || confirm || newSize) return;
       const value = event.key.toLowerCase();
       const command = event.ctrlKey || event.metaKey;
       if (command && value === "s") { event.preventDefault(); save(); }
+      if (command && value === "n" && !editable) { event.preventDefault(); beginImage(); }
       if (command && value === "o") { event.preventDefault(); pickPng(); }
       if (editable) return;
       if (command && value === "z") { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
       if (command && value === "y") { event.preventDefault(); redo(); }
       if (!command && !event.altKey) {
         const next = tools.find(item => item.key.toLowerCase() === value)?.id;
-        if (next && (next !== "erase" || doc?.alphaWritable)) setTool(next);
+        if (next && (next !== "erase" || displayedDoc?.alphaWritable) && (next !== "select" || !copy && !activePreview && displayedDoc?.writable && (!doc?.animationError || imageDraft))) setTool(next);
       }
     };
     window.addEventListener("keydown", key);
@@ -456,13 +512,15 @@ export function App() {
     // Start from the current tick only when play starts or the timeline changes.
   }, [playing, draftClock]);
 
-  const name = doc && fileName(doc.assetId);
-  const canSave = Boolean(doc?.dirty && doc.writable) && !busy && !activePreview && !copy;
+  const visibleDoc = imageDraft?.doc ?? doc;
+  const name = visibleDoc && fileName(visibleDoc.assetId);
+  const canSave = Boolean(imageDraft || doc?.dirty && doc.writable) && !busy && !activePreview && !copy;
+  const selectionNote = animationNote(doc, source);
   const count = diff?.revision === doc?.revision ? diff?.changedPixels : undefined;
   const diskConflict = failure?.code === "EXTERNAL_CHANGE" || failure?.code === "STALE_REVISION";
   const notice = failure && (labels[failure.code] ?? failure.message);
   const animation = doc?.animation;
-  const alphaWritable = doc?.alphaWritable !== false;
+  const alphaWritable = displayedDoc?.alphaWritable !== false;
 
   return <main className={"desk" + (inspect ? " inspector-open" : "")}>
     <header className="project-bar">
@@ -474,6 +532,7 @@ export function App() {
           if (!showMcp) refreshMcp();
         }}>MCP {pendingMcp > 0 && <span className="mcp-badge">{pendingMcp}</span>}</button>
         <button className="btn" disabled={Boolean(busy)} onClick={pickWorkspace}><Icon name="folder"/> 工作区</button>
+        <button className="btn" title="Ctrl+N" disabled={Boolean(busy || imageDraft || copy)} onClick={beginImage}><Icon name="plus"/> 新建 PNG</button>
         <button className="btn" title="Ctrl+O" disabled={Boolean(busy)} onClick={pickPng}><Icon name="file"/> 打开 PNG</button>
         <button className="btn primary" title="Ctrl+S" disabled={!canSave} onClick={save}><Icon name="save"/> 保存</button>
       </div>
@@ -492,7 +551,7 @@ export function App() {
           <div className="asset-list">
             {filtered.slice(offset, offset + PAGE_SIZE).map(asset => <button key={asset.assetId} className="asset"
               title={asset.assetId} aria-current={doc?.assetId === asset.assetId ? "true" : undefined}
-              disabled={Boolean(busy) || Boolean(copy)} onClick={() => openAsset(asset.assetId)}>
+              disabled={Boolean(busy || copy || imageDraft)} onClick={() => openAsset(asset.assetId)}>
               <Icon name="image" size={16}/><span><strong>{fileName(asset.assetId)}</strong>
                 <small>{asset.assetId.includes("/") ? asset.assetId.slice(0, asset.assetId.lastIndexOf("/")) : byteSize(asset.sizeBytes)}</small></span>
               {draftBaselines.current.has(asset.assetId) && <i aria-label="未保存"/>}
@@ -509,14 +568,15 @@ export function App() {
 
       <section className="editor" aria-label="编辑区">
         <div className="file-bar">
-          <div className="file-title"><Icon name="image"/><div><strong title={doc?.assetId}>{name ?? "新工作区"}</strong>
-            {doc && <small title={doc.assetId}>{doc.assetId}</small>}</div>
-            {(doc?.dirty || doc?.timeline?.dirty) && <span className="dirty-point" title="未保存"/>}
+          <div className="file-title"><Icon name="image"/><div><strong title={visibleDoc?.assetId}>{name ?? "新工作区"}</strong>
+            {visibleDoc && <small title={visibleDoc.assetId}>{imageDraft ? "内存草稿" : visibleDoc.assetId}</small>}</div>
+            {(imageDraft || doc?.dirty || doc?.timeline?.dirty) && <span className="dirty-point" title="未保存"/>}
           </div>
           <div className="editor-actions">
-            <button className="icon-btn" aria-label="撤销" title="撤销 · Ctrl+Z" disabled={!doc?.canUndo || Boolean(busy) || activePreview || Boolean(copy)} onClick={undo}><Icon name="undo"/></button>
-            <button className="icon-btn" aria-label="重做" title="重做 · Ctrl+Shift+Z" disabled={!doc?.canRedo || Boolean(busy) || activePreview || Boolean(copy)} onClick={redo}><Icon name="redo"/></button>
-            <button className="icon-btn" aria-label="从磁盘重载" title="从磁盘重载" disabled={!doc || Boolean(busy)} onClick={reload}><Icon name="reload"/></button>
+            <button className="icon-btn" aria-label="撤销" title="撤销 · Ctrl+Z" disabled={!visibleDoc?.canUndo || Boolean(busy) || activePreview || Boolean(copy)} onClick={undo}><Icon name="undo"/></button>
+            <button className="icon-btn" aria-label="重做" title="重做 · Ctrl+Shift+Z" disabled={!visibleDoc?.canRedo || Boolean(busy) || activePreview || Boolean(copy)} onClick={redo}><Icon name="redo"/></button>
+            {imageDraft ? <button className="btn compact" disabled={Boolean(busy)} onClick={() => setConfirm("discardNew")}>放弃新建</button>
+              : <button className="icon-btn" aria-label="从磁盘重载" title="从磁盘重载" disabled={!doc || Boolean(busy)} onClick={reload}><Icon name="reload"/></button>}
             <button className="icon-btn inspector-toggle" aria-label="查看检查器" aria-pressed={inspect} onClick={() => setInspect(!inspect)}><Icon name="diff"/></button>
           </div>
         </div>
@@ -526,16 +586,16 @@ export function App() {
           <button className="icon-btn" aria-label="关闭提示" onClick={() => setFailure(null)}><Icon name="close"/></button>
         </div>}
 
-        {showMcp && !copy && <McpDock state={mcp} detail={proposalDetail} doc={doc}
+        {showMcp && !copy && !imageDraft && <McpDock state={mcp} detail={proposalDetail} doc={doc}
           busy={Boolean(busy)} workspace={Boolean(project)} previewing={activePreview}
           onClose={() => { setShowMcp(false); setPreviewing(false); }}
           onToggle={toggleMcp} onSelect={selectProposal} onFocus={openAsset} onPreview={mcpPreview}
           onApply={applyMcp} onReject={rejectMcp}/>}
-        {doc && displayedDoc && region ? <>
+        {displayedDoc && region ? <>
           <div className="tool-strip" role="group" aria-label="编辑工具">
             {tools.map(item => <button key={item.id} className="tool-btn"
               aria-pressed={tool === item.id} title={item.name + " · " + item.key}
-              disabled={item.id === "erase" && !alphaWritable}
+              disabled={item.id === "erase" && !alphaWritable || item.id === "select" && (!displayedDoc.writable || !!copy || activePreview || !!doc?.animationError && !imageDraft)}
               onClick={() => setTool(item.id)}><Icon name={item.id}/><span>{item.name}</span><kbd>{item.key}</kbd></button>)}
             <label className="active-color" aria-label="画笔颜色">
               <span className="checker"><span style={{backgroundColor: "rgba(" + color.slice(0, 3).join(",") + "," + color[3] / 255 + ")"}}/></span>
@@ -545,8 +605,14 @@ export function App() {
                   setColor(value => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).concat(value[3]) as RGBA);
                 }}/>
             </label>
+            {imageDraft && <label className="draft-alpha">Alpha
+              <input aria-label="新图笔色 Alpha" type="number" min={0} max={255} value={color[3]}
+                onChange={e => {
+                  const n = e.target.valueAsNumber;
+                  if (Number.isInteger(n) && n >= 0 && n <= 255) setColor(([r,g,b]) => [r,g,b,n]);
+                }}/></label>}
           </div>
-          {!doc.writable && <p className="read-only"><Icon name="lock"/> {doc.readOnlyReason ?? "此 PNG 只能查看，不会转换或写入。"}</p>}
+          {!displayedDoc.writable && <p className="read-only"><Icon name="lock"/> {displayedDoc.readOnlyReason ?? "此 PNG 只能查看，不会转换或写入。"}</p>}
 
           {activePreview && <p className="mcp-preview-banner" role="status"><Icon name="diff"/> MCP 候选预览 · 未写入画布或磁盘</p>}
           {copy && <section className="copy-edit">
@@ -557,13 +623,16 @@ export function App() {
             <button className="btn compact" disabled={Boolean(busy)} onClick={() => { setCopy(null); setFailure(null); }}>放弃副本</button>
             <button className="btn primary compact" disabled={Boolean(busy) || !copy.name.trim()} onClick={saveCopy}>另存 PNG 和时序</button>
           </section>}
-          <PixelCanvas key={doc.assetId + (copy ? ":new-frame" : "")} doc={displayedDoc} region={region} tool={tool} color={color}
-            changeBounds={activePreview ? selectedProposal?.diff.bounds ?? null
-              : comparison && diff?.revision === doc.revision ? diff?.bounds ?? null : null}
-            busy={Boolean(busy)} onCommit={copy ? commitCopy : commit} onPoint={setPoint} onSample={setColor}
+          <PixelCanvas key={renderAssetId + (copy ? ":new-frame" : "")} doc={displayedDoc} region={region} tool={tool} color={color}
+            changeBounds={activePreview && !imageDraft ? selectedProposal?.diff.bounds ?? null
+              : !imageDraft && comparison && diff?.revision === doc?.revision ? diff?.bounds ?? null : null}
+            selectionNote={!imageDraft ? selectionNote : undefined}
+            onTransform={copy || activePreview || doc?.animationError && !imageDraft ? undefined
+              : edits => imageDraft ? commitLocal(edits, "选区变换") : mutate("选区变换", current => api.edit(current, edits))}
+            busy={Boolean(busy) || activePreview} onCommit={imageDraft ? edits => commitLocal(edits, "笔触") : copy ? commitCopy : commit} onPoint={setPoint} onSample={setColor}
             onStroke={value => { live.current.stroke = value; }}/>
-          {doc.animationError && <p className="read-only" role="status">动画元数据不可用：{doc.animationError}</p>}
-          {animation && !copy && <TimelinePane key={"timeline:" + doc.assetId} doc={doc} selected={selected} playhead={previewStep}
+          {!imageDraft && doc?.animationError && <p className="read-only" role="status">动画元数据不可用：{doc.animationError}</p>}
+          {doc && animation && !copy && !imageDraft && <TimelinePane key={"timeline:" + doc.assetId} doc={doc} selected={selected} playhead={previewStep}
             playing={playing} source={source} busy={Boolean(busy) || activePreview}
             select={selectStep} play={() => {
               if (tick >= (draftClock.at(-1) ?? 0)) setTick(0);
@@ -584,12 +653,14 @@ export function App() {
 
       <aside className="inspector" aria-label="材质检查器">
         <div className="panel-title"><span className="kicker">02 / INSPECT</span><h2>检查器</h2></div>
-        {project && !copy && <PalettePane key={String(project.sessionId) + ":" + project.projectPalette} project={project}
+        {project && !copy && !imageDraft && <PalettePane key={String(project.sessionId) + ":" + project.projectPalette} project={project}
           doc={doc} source={source} color={color} defaults={palette} recent={recent} visible={wideInspector || inspect}
           busy={Boolean(busy)} onPick={value => {
             if (!working.current && !live.current.stroke) setColor(value);
           }}/>}
-        {doc && !copy ? <>
+        {imageDraft && region ? <section className="inspect-pane"><div className="pane-label"><h3>未保存预览</h3></div>
+          <div className="preview-well"><PreviewTile doc={imageDraft.doc} region={region} size={112} label="新 PNG 预览"/></div>
+          <p>RGBA8 · {imageDraft.doc.width} × {imageDraft.doc.height}</p></section> : doc && !copy ? <>
           <section className="inspect-pane">
             <div className="pane-label"><h3>材质预览</h3><span className="mono">{playing ? "PLAY" : animation ? "FRAME" : "STATIC"}</span></div>
             <div className="preview-well">{previewRegion ? <PreviewTile doc={doc} region={previewRegion} size={112} label="材质预览"/> : <p>草稿已播完</p>}</div>
@@ -632,24 +703,50 @@ export function App() {
     </div>
     <footer className="status-line" aria-live="polite">
       <span><span className={"status-light" + (live.current.dirty ? " warm" : "")}/>{busy || status}</span>
-      <span className="mono">{point ? "X " + point.x + "  Y " + point.y : recordStatus(doc)}</span>
+      <span className="mono">{point ? "X " + point.x + "  Y " + point.y : recordStatus(visibleDoc)}</span>
       <span className="status-local"><Icon name="lock" size={13}/> 本地工作区</span>
     </footer>
 
+    <dialog ref={newDialog} onCancel={() => setNewSize(null)} aria-labelledby="new-image-title">
+      {newSize && <form onSubmit={e => {
+        e.preventDefault(); if (validSize(Number(newSize.w), Number(newSize.h))) createImage(Number(newSize.w), Number(newSize.h), newSize.filled);
+      }}>
+        <h2 id="new-image-title">新建 PNG</h2>
+        <p>先在画布绘制，保存时才选择文件位置。</p>
+        <div className="precision-row">{[16, 32, 64, 128].map(n =>
+          <button type="button" className="btn compact" key={n} onClick={() => setNewSize({ ...newSize, w: String(n), h: String(n) })}>{n} × {n}</button>)}</div>
+        <div className="precision-row">
+          <label>宽 <input type="number" min={1} max={8192} aria-label="图片宽度" value={newSize.w} onChange={e => setNewSize({ ...newSize, w: e.target.value })}/></label>
+          <label>高 <input type="number" min={1} max={8192} aria-label="图片高度" value={newSize.h} onChange={e => setNewSize({ ...newSize, h: e.target.value })}/></label>
+          <label><input type="checkbox" checked={newSize.filled} onChange={e => setNewSize({ ...newSize, filled: e.target.checked })}/>用当前笔色填充</label>
+        </div>
+        {!validSize(Number(newSize.w), Number(newSize.h)) && <p role="alert">每边 1–8192 px，合计最多 1,048,576 像素。</p>}
+        <div className="dialog-actions"><button type="button" className="btn" onClick={() => setNewSize(null)}>取消</button>
+          <button className="btn primary" disabled={!validSize(Number(newSize.w), Number(newSize.h))}>创建草稿</button></div>
+      </form>}
+    </dialog>
+
     <dialog ref={dialog} onCancel={() => setConfirm(null)} aria-labelledby="confirm-title">
-      <h2 id="confirm-title">{confirm === "reload" ? "从磁盘重载材质？" : "关闭像素工坊？"}</h2>
-      <p>画布中尚未保存的像素、时序或副本会被放弃。磁盘上的文件不会被覆盖。</p>
+      <h2 id="confirm-title">{confirm === "reload" ? "从磁盘重载材质？" : confirm === "discardNew" ? "放弃新 PNG？" : "关闭像素工坊？"}</h2>
+      <p>{confirm === "discardNew" ? "只放弃未保存的新图，不影响原工作区草稿。" : "尚未保存的像素、时序或副本会被放弃，不覆盖磁盘文件。"}</p>
       <div className="dialog-actions">
         <button className="btn" autoFocus onClick={() => setConfirm(null)}>保留笔触</button>
         <button className="btn primary" onClick={() => {
           const choice = confirm;
           setConfirm(null);
           if (choice === "reload") reloadNow();
+          if (choice === "discardNew") { setImageDraft(null); setPoint(null); setFailure(null); setStatus("已放弃新建草稿"); }
           if (choice === "exit") void getCurrentWindow().destroy().catch(error => setFailure(normalizeFailure(error)));
-        }}>{confirm === "reload" ? "放弃并重载" : "放弃并关闭"}</button>
+        }}>{confirm === "reload" ? "放弃并重载" : confirm === "discardNew" ? "放弃新图" : "放弃并关闭"}</button>
       </div>
     </dialog>
   </main>;
+}
+
+function animationNote(doc: Snapshot | null, source: number) {
+  if (!doc?.animation || source < 0) return undefined;
+  const count = doc.animation.frames.filter(step => step.index === source).length;
+  return count > 1 ? "源帧 F" + source + " 被 " + count + " 个播放步共享。" : "只编辑源帧 F" + source + "。";
 }
 
 function recordStatus(doc: Snapshot | null) {

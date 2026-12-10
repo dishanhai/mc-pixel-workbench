@@ -18,7 +18,7 @@ pub use project_palette::{
     ProjectPalette,
 };
 pub use timeline::{TimelineAction, TimelineView};
-pub use workspace::Workspace;
+pub use workspace::{publish_new_png, Workspace};
 
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};

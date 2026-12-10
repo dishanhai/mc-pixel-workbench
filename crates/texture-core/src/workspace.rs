@@ -610,6 +610,82 @@ fn stage(parent: &Path, bytes: &[u8], max: u64) -> Result<tempfile::NamedTempFil
     Ok(temp)
 }
 
+/// Publish a new static RGBA8 image without replacing either an asset or its sidecar.
+pub fn publish_new_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<u64> {
+    let png = png_io::encode_rgba(width, height, rgba)?;
+    publish_texture_files(path, &png, None)?;
+    Ok(png.len() as u64)
+}
+
+fn vacant(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists,
+            "目标 PNG 或同名 .png.mcmeta 已存在；请选择新名称。").into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn publish_texture_files(path: &Path, png: &[u8], metadata: Option<&[u8]>) -> Result<()> {
+    let name = path.file_name().and_then(|s| s.to_str())
+        .ok_or_else(|| Error::InvalidAsset("请选择有效的 PNG 文件名。".into()))?;
+    let relative = asset_relative(name)?;
+    if relative.components().count() != 1 || name.starts_with('.') || name.contains(['<','>','"','|','?','*']) {
+        return Err(Error::InvalidAsset("请选择有效的 PNG 文件名。".into()));
+    }
+    let parent = path.parent().ok_or_else(|| Error::InvalidAsset("请选择保存目录。".into()))?.canonicalize()?;
+    let path = parent.join(&relative);
+    let sidecar = parent.join(metadata_relative(&relative));
+    vacant(&path)?;
+    vacant(&sidecar)?;
+    let temp = stage(&parent, png, png_io::MAX_PNG_BYTES)?;
+    let meta_temp = metadata.map(|bytes| stage(&parent, bytes, MAX_METADATA_BYTES)).transpose()?;
+    vacant(&path)?;
+    vacant(&sidecar)?;
+    if let Some(meta_temp) = meta_temp {
+        drop(meta_temp.persist_noclobber(&sidecar).map_err(|err| err.error)?);
+    }
+    if let Err(error) = temp.persist_noclobber(&path) {
+        if let Some(bytes) = metadata {
+            if existing_file(&parent, &metadata_relative(&relative))
+                .and_then(|p| read_limited(&p, MAX_METADATA_BYTES)).ok().as_deref() == Some(bytes) {
+                fs::remove_file(&sidecar)?;
+            }
+        }
+        return Err(error.error.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+
+    #[test]
+    fn new_png_protects_orphan_sidecar_and_preserves_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("icon.png");
+        let sidecar = dir.path().join("icon.png.mcmeta");
+        fs::write(&sidecar, b"orphan").unwrap();
+        assert!(publish_new_png(&png, 1, 1, &[1,2,3,128]).is_err());
+        assert!(!png.exists());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"orphan");
+        fs::remove_file(&sidecar).unwrap();
+        let exact = [16,32,48,128,112,96,80,0];
+        publish_new_png(&png, 2, 1, &exact).unwrap();
+        let old = fs::read(&png).unwrap();
+        assert_eq!(png_io::decode(&old).unwrap().rgba, exact);
+        assert!(publish_new_png(&png, 1, 1, &[0;4]).is_err());
+        assert_eq!(fs::read(&png).unwrap(), old);
+        assert!(!sidecar.exists());
+        #[cfg(windows)]
+        {
+            assert!(publish_new_png(&dir.path().join("ICON.png"), 1, 1, &[0;4]).is_err());
+            assert!(publish_new_png(&dir.path().join("CON.png"), 1, 1, &[0;4]).is_err());
+        }
+    }
+}
+
 fn no_timeline() -> Error {
     Error::ReadOnly("No valid animation metadata to edit.".into())
 }

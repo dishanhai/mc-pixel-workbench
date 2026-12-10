@@ -111,6 +111,9 @@ export const api = {
   undo: (doc: Snapshot) => invoke<Snapshot>("undo_texture", args(doc)),
   redo: (doc: Snapshot) => invoke<Snapshot>("redo_texture", args(doc)),
   reload: (doc: Snapshot) => invoke<Snapshot>("reload_texture", args(doc)),
+  saveNew: ({ width, height, rgba }: Snapshot) => invoke<{
+    name: string; opened: { project: Project; snapshot: Snapshot } | null; open_error: string | null;
+  } | null>("save_new_image", { width, height, rgba }),
   save: (doc: Snapshot) => invoke<Snapshot>("save_texture", args(doc)),
   editTimeline: (doc: Snapshot, action: TimelineAction) =>
     invoke<Snapshot>("edit_timeline", { ...args(doc), action }),

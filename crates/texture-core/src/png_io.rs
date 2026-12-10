@@ -154,6 +154,10 @@ pub(crate) fn encode_saved(snapshot: &Snapshot, format: &Format) -> Result<Vec<u
     )
 }
 
+pub(crate) fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    encode(width, height, rgba, ColorType::Rgba, &[])
+}
+
 fn encode(
     width: u32,
     height: u32,

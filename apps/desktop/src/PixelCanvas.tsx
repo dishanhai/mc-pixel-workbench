@@ -1,12 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as Pointer } from "react";
 import type { PixelEdit, Point, Region, RGBA, Snapshot } from "./api.ts";
 import { Icon } from "./icons.tsx";
 import { intersect, line, place, pointAt, rgbaAt, STEPS } from "./pixels.ts";
 import type { Viewport } from "./pixels.ts";
 
-export type Tool = "pen" | "erase" | "sample" | "hand";
-type Active = { id: number; kind: "pan"; start: Point; origin: Point }
+import { patchPixels, selectionBetween, transform } from "./precision.ts";
+import type { Turn } from "./precision.ts";
+
+export type Tool = "pen" | "erase" | "sample" | "hand" | "select";
+type Active = { id: number; kind: "selection"; start: Point }
+  | { id: number; kind: "pan"; start: Point; origin: Point }
   | { id: number; kind: "stroke"; last: Point | null; color: RGBA; edits: Map<number, PixelEdit> };
 
 function blit(canvas: HTMLCanvasElement, doc: Snapshot, region: Region) {
@@ -38,9 +42,11 @@ export function PreviewTile({ doc, region, size = 82, label }: {
 }
 
 const zero = { x: 0, y: 0 };
-export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCommit, onSample, onPoint, onStroke }: {
+export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, selectionNote, onTransform, onCommit, onSample, onPoint, onStroke }: {
   doc: Snapshot; region: Region; tool: Tool; color: RGBA; busy: boolean;
   changeBounds: Region | null;
+  selectionNote?: string;
+  onTransform?: (edits: PixelEdit[]) => Promise<boolean>;
   onCommit: (edits: PixelEdit[]) => Promise<boolean>;
   onSample: (rgba: RGBA) => void;
   onPoint: (point: Point | null) => void;
@@ -60,6 +66,24 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
   const [grid, setGrid] = useState(true);
   const [dragging, setDragging] = useState(false);
   const placement = place(view, region, zoom, pan);
+  const [selection, setSelection] = useState<Region | null>(null);
+  const [target, setTarget] = useState<Point>(zero);
+  const [turn, setTurn] = useState<Turn>("none");
+  const [copyArea, setCopyArea] = useState(false);
+  const [clip, setClip] = useState(false);
+  const selecting = tool === "select" && Boolean(onTransform) && doc.writable;
+  const result = useMemo(() => selecting && selection && !dragging
+    ? transform(doc, region, selection, target, turn, copyArea, clip) : null,
+    [selecting, selection, target, turn, copyArea, clip, dragging, doc, region]);
+  const preview = useMemo(() => result?.edits.length
+    ? { ...doc, rgba: patchPixels(doc, result.edits) } : doc, [doc, result]);
+
+  function choose(rect: Region) {
+    setSelection(rect);
+    setTarget({ x: rect.x, y: rect.y });
+    setTurn("none");
+  }
+  useLayoutEffect(() => { setSelection(null); }, [region.x, region.y, region.width, region.height]);
 
   useLayoutEffect(() => {
     const el = stage.current;
@@ -101,7 +125,7 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
 
   const resetPreview = () => {
     const tile = source.current ??= document.createElement("canvas");
-    blit(tile, doc, region);
+    blit(tile, preview, region);
     draw();
   };
 
@@ -109,7 +133,7 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
     if (gesture.current?.kind === "stroke") { gesture.current = null; onStroke(false); }
     cursor.current = null;
     resetPreview();
-  }, [doc, region]);
+  }, [preview, region]);
 
   useLayoutEffect(() => {
     drawNow.current = () => {
@@ -162,6 +186,20 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
         ctx.setLineDash([6 * view.dpr, 4 * view.dpr]);
         ctx.strokeRect(x + (changed.x - region.x) * scale, y + (changed.y - region.y) * scale,
           changed.width * scale, changed.height * scale);
+        ctx.setLineDash([]);
+      }
+      if (selecting && selection) {
+        const outline = (r: Region, color: string) => {
+          const visible = intersect(r, region);
+          if (!visible) return;
+          ctx.lineWidth = 2 * view.dpr;
+          ctx.strokeStyle = color;
+          ctx.strokeRect(x + (visible.x - region.x) * scale, y + (visible.y - region.y) * scale,
+            visible.width * scale, visible.height * scale);
+        };
+        ctx.setLineDash([4 * view.dpr, 3 * view.dpr]);
+        outline(selection, "#b2d9ff");
+        if (result?.edits.length) outline(result.dest, "#ffd188");
         ctx.setLineDash([]);
       }
       if (cursor.current) {
@@ -219,6 +257,15 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
       return;
     }
     if (!hit) return;
+    if (selecting && !event.altKey && !busy) {
+      event.currentTarget.focus({ preventScroll: true });
+      event.currentTarget.setPointerCapture(event.pointerId);
+      gesture.current = { id: event.pointerId, kind: "selection", start: hit };
+      setDragging(true);
+      choose(selectionBetween(hit, hit));
+      return;
+    }
+    if (tool === "select" && !event.altKey) return;
     if (tool === "sample" || event.altKey) { onSample(rgbaAt(doc.rgba, doc.width, hit)); return; }
     if (!doc.writable || busy) return;
     event.currentTarget.focus({ preventScroll: true });
@@ -242,6 +289,9 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
     }
     const hit = pointAt(p, placement, region);
     mark(hit);
+    if (active?.kind === "selection" && active.id === event.pointerId && hit) {
+      choose(selectionBetween(active.start, hit));
+    }
     if (active?.kind === "stroke" && active.id === event.pointerId) {
       if (hit) paint(active, hit);
       else active.last = null;
@@ -252,7 +302,7 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
     const active = gesture.current;
     if (!active || active.id !== event.pointerId) return;
     gesture.current = null;
-    if (active.kind === "pan") { setDragging(false); return; }
+    if (active.kind === "pan" || active.kind === "selection") { setDragging(false); return; }
     onStroke(false);
     if (commit && active.edits.size) {
       void onCommit([...active.edits.values()]).then(ok => { if (!ok) resetPreview(); });
@@ -295,6 +345,36 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
         <button className="icon-btn toggle" aria-label="像素网格" title="像素网格" aria-pressed={grid} onClick={() => setGrid(!grid)}><Icon name="grid"/></button>
       </div>
     </div>
+    {selecting && <section className="precision-bar" aria-label="精确选区">
+      <div className="precision-row"><strong>源选区</strong>
+        {(["x", "y", "width", "height"] as const).map((key, i) => {
+          const rect = selection ?? { x: region.x, y: region.y, width: 1, height: 1 };
+          const offset = key === "x" || key === "y" ? region[key] : 0;
+          const label = ["X", "Y", "W", "H"][i];
+          return <label key={key}>{label}<input aria-label={"源选区 " + label} type="number"
+            min={i < 2 ? 0 : 1} value={rect[key] - offset} disabled={busy}
+            onChange={e => { if (e.target.value !== "") choose({ ...rect, [key]: e.target.valueAsNumber + offset }); }}/></label>;
+        })}
+        <button className="btn compact" disabled={busy} onClick={() => choose(region)}>全选</button>
+        {selection && <button className="btn compact" onClick={() => setSelection(null)}>取消选区</button>}
+      </div>
+      {selection && <div className="precision-row"><strong>目标</strong>
+        {(["x", "y"] as const).map(key => <label key={key}>{key.toUpperCase()}
+          <input type="number" aria-label={"目标 " + key.toUpperCase()} disabled={busy} value={target[key] - region[key]}
+            onChange={e => { if (e.target.value !== "") setTarget({ ...target, [key]: e.target.valueAsNumber + region[key] }); }}/></label>)}
+        <select aria-label="选区变换" value={turn} disabled={busy} onChange={e => setTurn(e.target.value as Turn)}>
+          <option value="none">平移 / 复制</option><option value="horizontal">水平翻转</option>
+          <option value="vertical">垂直翻转</option><option value="clockwise">顺时针 90°</option>
+        </select>
+        <label><input type="checkbox" checked={copyArea} disabled={busy} onChange={e => setCopyArea(e.target.checked)}/>保留原图块</label>
+        <label><input type="checkbox" checked={clip} disabled={busy} onChange={e => setClip(e.target.checked)}/>允许裁剪</label>
+        <button className="btn primary compact" disabled={busy || !result?.edits.length} onClick={() => {
+          if (result?.edits.length && onTransform) void onTransform(result.edits).then(ok => { if (ok) setSelection(null); });
+        }}>应用变换</button>
+      </div>}
+      <small role="status">{result?.error || [result?.edits.length ? "琥珀框为预览，尚未应用。"
+        : "拖拽选区或输入坐标；画布聚焦时方向键移动目标一像素。", selectionNote].filter(Boolean).join(" ")}</small>
+    </section>}
     <div ref={stage} className="pixel-stage">
       <canvas ref={canvas} width={view.width} height={view.height} tabIndex={0}
         className={"pixel-canvas is-" + tool + (dragging ? " dragging" : "")}
@@ -307,6 +387,11 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
             ArrowRight: { x: 1, y: 0 }, ArrowUp: { x: 0, y: -1 }, ArrowDown: { x: 0, y: 1 } };
           if (event.key in delta) {
             event.preventDefault();
+            if (selecting && selection && !busy && !gesture.current) {
+              const step = delta[event.key];
+              setTarget(value => ({ x: value.x + step.x, y: value.y + step.y }));
+              return;
+            }
             const point = cursor.current ?? { x: region.x, y: region.y };
             const step = delta[event.key];
             mark({ x: Math.min(region.x + region.width - 1, Math.max(region.x, point.x + step.x)),
@@ -314,7 +399,7 @@ export function PixelCanvas({ doc, region, tool, color, busy, changeBounds, onCo
           } else if (event.code === "Space" && !event.repeat && cursor.current) {
             event.preventDefault();
             if (tool === "sample") onSample(rgbaAt(doc.rgba, doc.width, cursor.current));
-            else if (tool !== "hand" && doc.writable && !busy) {
+            else if (tool !== "hand" && tool !== "select" && doc.writable && !busy) {
               void onCommit([{ ...cursor.current, rgba: tool === "erase" ? [0, 0, 0, 0] : color }]);
             }
           }

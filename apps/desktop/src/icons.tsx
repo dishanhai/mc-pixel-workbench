@@ -4,6 +4,7 @@ const paths = {
   folder: <path d="M3 6h7l2 2h9v11H3z"/>,
   file: <><path d="M6 3h8l4 4v14H6zM14 3v5h4"/><path d="M9 15h6m-6-3h6"/></>,
   save: <><path d="M4 4h13l3 3v13H4z"/><path d="M8 4v6h8V4M8 20v-6h8v6"/></>,
+  select: <rect x="4" y="4" width="16" height="16" rx="2" strokeDasharray="3 2"/>,
   pen: <><path d="M4 16 16 4l4 4L8 20l-4 1zM13 7l4 4"/><path d="M4 16l4 4"/></>,
   erase: <path d="m4 14 9-10 7 7-8 9H9zM9 9l7 7M12 20h8"/>,
   sample: <><path d="m7 13 8-8 4 4-8 8-5 1z"/><path d="m12 7 5 5M6 18l-2 2"/></>,
