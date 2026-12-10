@@ -50,10 +50,12 @@ export type Project = {
   sessionId: number;
   projectPalette: boolean;
 };
+export type EditorOpen = { snapshot: Snapshot; externalChange?: boolean };
+type OpenedTexture = EditorOpen & { project: Project };
 type Transfer = {
   name: string;
   paired: boolean;
-  opened: { project: Project; snapshot: Snapshot } | null;
+  opened: OpenedTexture | null;
   open_error: string | null;
 };
 
@@ -140,14 +142,18 @@ export const api = {
   versionSaveCandidate: (sessionId: number, comparisonId: string) =>
     invoke<string | null>("version_save_candidate", { sessionId, comparisonId }),
   pickWorkspace: () => invoke<Project | null>("pick_workspace"),
-  pickTexture: () => invoke<{ project: Project; snapshot: Snapshot } | null>("pick_texture"),
+  pickTexture: () => invoke<OpenedTexture | null>("pick_texture"),
   closeWorkspace: () => invoke<void>("close_workspace"),
   open: (assetId: string) => invoke<Snapshot>("open_texture", { assetId }),
+  openForEditor: (sessionId: number, assetId: string) =>
+    invoke<EditorOpen>("open_texture_for_editor", { sessionId, assetId }),
   edit: (doc: Snapshot, edits: PixelEdit[]) => invoke<Snapshot>("edit_texture", { ...args(doc), edits }),
   undo: (doc: Snapshot) => invoke<Snapshot>("undo_texture", args(doc)),
   redo: (doc: Snapshot) => invoke<Snapshot>("redo_texture", args(doc)),
   reload: (doc: Snapshot) => invoke<Snapshot>("reload_texture", args(doc)),
   importPng: () => invoke<Transfer | null>("import_png"),
+  rescueTexture: (sessionId: number, doc: Snapshot) =>
+    invoke<Transfer | null>("rescue_texture", { sessionId, ...args(doc) }),
   exportPng: (sessionId: number, doc: Snapshot, frame: number | null) =>
     invoke<Transfer | null>("export_png", { sessionId, ...args(doc), frame }),
   saveNew: ({ width, height, rgba }: Snapshot) =>

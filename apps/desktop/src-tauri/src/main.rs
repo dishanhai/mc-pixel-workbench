@@ -210,9 +210,17 @@ struct Project {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EditorTexture {
+    snapshot: Snapshot,
+    external_change: bool,
+}
+
+#[derive(Serialize)]
 struct OpenTexture {
     project: Project,
-    snapshot: Snapshot,
+    #[serde(flatten)]
+    texture: EditorTexture,
 }
 
 #[derive(Serialize)]
@@ -253,7 +261,7 @@ fn project(session: &Session) -> Cmd<Project> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "本地工作区".to_owned()),
-        assets: session.workspace.list_assets()?,
+        assets: session.workspace.editor_assets()?,
         session_id: session.id,
         project_palette: session.project_palette,
     })
@@ -369,11 +377,11 @@ fn open_picked_texture(app: &AppHandle, state: &Store, path: PathBuf) -> Cmd<Ope
     let mut state = state_lock(&state)?;
     if let Some(current) = state.session.as_mut() {
         if let Ok(relative) = path.strip_prefix(&current.root) {
-            let snapshot = current.workspace.open(&path_id(relative)?)?;
+            let texture = editor_texture(current, &path_id(relative)?)?;
             let linked = current.inbox.is_some();
             let result = OpenTexture {
                 project: project(current)?,
-                snapshot,
+                texture,
             };
             drop(state);
             if linked {
@@ -395,10 +403,10 @@ fn open_picked_texture(app: &AppHandle, state: &Store, path: PathBuf) -> Cmd<Ope
             .map_err(|error| Failure::new("INVALID_ASSET", error.to_string()))?,
     )?;
     let mut candidate = session(root.to_path_buf(), false)?;
-    let snapshot = candidate.workspace.open(&asset_id)?;
+    let texture = editor_texture(&mut candidate, &asset_id)?;
     let result = OpenTexture {
         project: project(&candidate)?,
-        snapshot,
+        texture,
     };
     state.session = Some(candidate);
     state.health = None;
@@ -488,6 +496,31 @@ async fn export_png(app: AppHandle, state: State<'_, Store>,
 }
 
 #[tauri::command]
+async fn rescue_texture(
+    app: AppHandle,
+    state: State<'_, Store>,
+    session_id: u64,
+    asset_id: String,
+    expected_revision: u64,
+) -> Cmd<Option<Transfer>> {
+    with_session(&state, |session| {
+        require_session(session, session_id)?;
+        Ok(session.workspace.check_rescue(&asset_id, expected_revision)?)
+    })?;
+    let stem = Path::new(&asset_id).file_stem().and_then(|s| s.to_str()).unwrap_or("texture");
+    let Some(path) = app.dialog().file().set_title("从内存另存草稿")
+        .set_file_name(format!("{stem}_recovered.png")).add_filter("PNG", &["png"]).blocking_save_file()
+    else { return Ok(None); };
+    let path = output_path(dialog_path(path)?)?;
+    let paired = with_session(&state, |session| {
+        require_session(session, session_id)?;
+        Ok(session.workspace.rescue_texture(&asset_id, expected_revision, &path)?)
+    })?;
+    let name = path.file_name().expect("published name").to_string_lossy().into_owned();
+    Ok(Some(Transfer { name, paired, opened: None, open_error: None }))
+}
+
+#[tauri::command]
 async fn close_workspace(app: AppHandle, state: State<'_, Store>) -> Cmd<()> {
     {
         let mut guard = state_lock(&state)?;
@@ -502,6 +535,33 @@ async fn close_workspace(app: AppHandle, state: State<'_, Store>) -> Cmd<()> {
 #[tauri::command]
 async fn open_texture(app: AppHandle, state: State<'_, Store>, asset_id: String) -> Cmd<Snapshot> {
     write_snapshot(&app, &state, false, |workspace| workspace.open(&asset_id))
+}
+
+fn editor_texture(session: &mut Session, asset_id: &str) -> Cmd<EditorTexture> {
+    let (snapshot, external_change) = session.workspace.open_for_editor(asset_id)?;
+    if let Some(inbox) = session.inbox.as_mut() {
+        if external_change {
+            inbox.source_conflict(&snapshot.asset_id);
+        } else {
+            inbox.observe(&snapshot, false);
+        }
+    }
+    Ok(EditorTexture { snapshot, external_change })
+}
+
+#[tauri::command]
+async fn open_texture_for_editor(
+    app: AppHandle,
+    state: State<'_, Store>,
+    session_id: u64,
+    asset_id: String,
+) -> Cmd<EditorTexture> {
+    let (texture, linked) = with_session(&state, |session| {
+        require_session(session, session_id)?;
+        Ok((editor_texture(session, &asset_id)?, session.inbox.is_some()))
+    })?;
+    if linked { notify(&app); }
+    Ok(texture)
 }
 
 #[tauri::command]
@@ -706,7 +766,7 @@ async fn texture_palette(
         require_session(session, session_id)?;
         session
             .workspace
-            .cached_snapshot(&asset_id)
+            .verified_snapshot(&asset_id)?
             .filter(|snapshot| snapshot.revision == expected_revision)
             .cloned()
             .ok_or_else(|| Failure::new("STALE_REVISION", "材质草稿已变化，请重新读取用色。"))
@@ -725,7 +785,7 @@ async fn texture_palette(
     .map_err(|_| Failure::new("PALETTE_FAILED", "用色统计暂不可用。"))??;
     with_session(&state, |session| {
         require_session(session, session_id)?;
-        if session.workspace.cached_revision(&asset_id) != Some(expected_revision) {
+        if session.workspace.verified_snapshot(&asset_id)?.map(|doc| doc.revision) != Some(expected_revision) {
             return Err(Failure::new(
                 "STALE_REVISION",
                 "材质草稿已变化，请重新读取用色。",
@@ -963,6 +1023,7 @@ fn main() {
             pick_texture,
             close_workspace,
             open_texture,
+            open_texture_for_editor,
             edit_texture,
             undo_texture,
             redo_texture,
@@ -971,6 +1032,7 @@ fn main() {
             save_new_image,
             import_png,
             export_png,
+            rescue_texture,
             diff_texture,
             edit_timeline,
             save_timeline,

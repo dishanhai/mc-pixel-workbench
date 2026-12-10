@@ -2,7 +2,7 @@
 
 import { spawn, execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, writeFile, readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
@@ -55,7 +55,7 @@ try{
  await new Promise((ok,bad)=>execFile("powershell.exe",["-NoProfile","-EncodedCommand",Buffer.from(ps,"utf16le").toString("base64")],{windowsHide:true,timeout:18500},(e,stdout,stderr)=>e?bad(Error("Native picker exit "+e.code+" "+stdout.slice(0,2500)+" "+stderr)):ok(stdout)));
  }
  await wait(()=>read('Boolean(document.querySelector("h1"))'));
- if (!process.argv.includes("--versions")) {
+ if (!process.argv.some(arg=>arg==="--versions"||arg==="--rescue")) {
  assert.ok(await click("新建 PNG"));
  assert.ok(await click("创建草稿"));
  assert.equal(await read('document.querySelector(".view-label").textContent.includes("16 × 16")'),true);
@@ -189,7 +189,13 @@ try{
   cli.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/initialized"})+"\n");
   assert.deepEqual((await rpc("tools/list",{})).tools.map(tool=>tool.name).sort(),["audit_assets","commit_edit","inspect_asset","list_assets","propose_edit"]);
   async function tool(name,args) {
-   const r=await rpc("tools/call",{name,arguments:args});
+   let r;
+   for(let attempt=0;attempt<8;attempt++) {
+    r=await rpc("tools/call",{name,arguments:args});
+    if(!r.isError||r.structuredContent?.code!=="DESKTOP_BUSY") break;
+    // A known pre-dispatch rejection, not a timeout or an uncertain write.
+    await new Promise(r=>setTimeout(r,25));
+   }
    assert.ok(!r.isError,JSON.stringify(r));
    return r.structuredContent ?? JSON.parse(r.content.find(c=>c.type==="text").text);
   }
@@ -258,7 +264,14 @@ try{
    await wait(()=>click("返回画布"));
    assert.deepEqual(await readFile(multiPath),png);
    assert.equal(await readFile(multiPath+".mcmeta","utf8"),timings);
-   console.log(JSON.stringify({status:"PASS",phase:"3.6 native physical frames",dir,checks:["actual read, audit and proposal receipts","unplayed F2","repeated F3","incoming proposal preserved foreground asset","read-only preview did not write source"]}));
+   await writeFile(multiPath,bytes);
+   await unlink(multiPath+".mcmeta");
+   const refreshed=await tool("inspect_asset",{assetId:multi,view:"summary"});
+   assert.ok(refreshed.revision>scan.revision);
+   assert.equal(refreshed.width,16);
+   assert.equal(refreshed.height,16);
+   assert.equal(refreshed.animation,null);
+   console.log(JSON.stringify({status:"PASS",phase:"3.6 native physical frames",dir,checks:["actual read, audit and proposal receipts","unplayed F2","repeated F3","incoming proposal preserved foreground asset","read-only preview did not write source","clean external PNG and sidecar replacement returned updated revision and dimensions through existing pipe"]}));
   }
  }
  const ctmOption=process.argv.find(arg=>arg.startsWith("--ctm-root="));
@@ -294,6 +307,33 @@ try{
   console.log(JSON.stringify({status:"PASS",phase:"3.4 native CTM",dir,checks:["actual GTCEu base and LDLib atlas","shared-edge atlas coordinates verified","explicit preview and inner corner","source PNG and sidecar unchanged"]}));
  }
  console.log(JSON.stringify({status:"PASS",dir,checks:["native save picker","new 16x16 draft","alpha 128 pencil","selection preview/apply","undo/redo","PNG reopened exact","no sidecar"]}));
+ }
+ if (process.argv.includes("--rescue")) {
+  const asset=join(dir,"outside-edit.png"), sidecar=asset+".mcmeta", copy=join(dir,"rescued.png");
+  const pixels=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAAGCAYAAADpJ08yAAAAQUlEQVR4AQE2AMn/ABAgMIAQIDCAABAgMIAAAAAAAABQ//8AUP//AABQ//8AUP//AAD/QP8A/0D/AAD/QP8A/0D/t9EU0Wd4R5cAAAAASUVORK5CYII=","base64");
+  const meta=JSON.stringify({preserve:{owner:"draft"},animation:{frametime:2,frames:[0,1,{index:0,time:5}]}});
+  const changed=JSON.stringify({preserve:{owner:"external"},animation:{frames:[1,0]}});
+  await writeFile(asset,pixels); await writeFile(sidecar,meta);
+  await writeFile(join(dir,"second.png"),pixels);
+  await wait(()=>click("打开 PNG")); await ownPicker(asset,1148);
+  await wait(()=>click("播放步 3，源帧 F0，5 tick"));
+  await read('(()=>{const t=document.querySelector("[aria-label=当前播放步时长]");t.focus();t.select();})()');
+  await send("Input.insertText",{text:"11"});
+  await wait(()=>click("设定 tick"));
+  await wait(()=>read('Boolean(document.querySelector(".timeline-draft"))'));
+  const chooseAsset=(id)=>read('(()=>{const b=document.querySelector('+JSON.stringify('button.asset[title="'+id+'"]')+');if(!b||b.disabled)return false;b.click();return true;})()');
+  await wait(()=>chooseAsset("second.png"));
+  await wait(()=>read('document.querySelector(".file-title")?.textContent.includes("second.png")'));
+  await writeFile(sidecar,changed);
+  await wait(()=>chooseAsset("outside-edit.png"));
+  await wait(()=>read('document.querySelector(".file-title")?.textContent.includes("outside-edit.png") && Boolean(document.querySelector(".timeline-draft"))'));
+  await wait(()=>click("从内存另存草稿")); await ownPicker(copy,1001,"从内存另存草稿");
+  await wait(async()=>{try{return JSON.parse(await readFile(copy+".mcmeta","utf8")).animation.frames[2]?.time===11;}catch{return false;}});
+  assert.deepEqual(await readFile(copy),pixels);
+  assert.equal(JSON.parse(await readFile(copy+".mcmeta","utf8")).preserve.owner,"draft");
+  assert.equal(await readFile(sidecar,"utf8"),changed);
+  assert.ok(await read('Boolean(document.querySelector(".timeline-draft"))'));
+  console.log(JSON.stringify({status:"PASS",phase:"native conflicted-draft rescue",dir,checks:["switch between assets while keeping dirty draft","true external sidecar change","re-enter conflicted draft by explicit asset selection","explicit second native dialog","recovered draft timing and metadata to a new pair","external source and dirty draft unchanged"]}));
  }
  if (process.argv.includes("--versions")) {
   const repo=await mkdtemp(join(tmpdir(),"pixel-versions-native-")), name="versioned.png", asset=join(repo,name);

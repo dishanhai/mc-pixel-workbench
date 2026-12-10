@@ -347,3 +347,9 @@ dialog p { margin: 8px 0 13px; line-height: 1.65; color: #c1cbbf; }
   .version-preview { padding: 4px; }
   .version-controls .mono { flex-basis: 100%; }
 }
+
+.notice-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px; }
+@media (max-width: 540px) {
+  .notice:has(.notice-actions .primary) { display: block; }
+  .notice:has(.notice-actions .primary) > span { display: block; }
+}

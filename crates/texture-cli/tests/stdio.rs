@@ -906,3 +906,42 @@ mod desktop_link {
         other_pack.original();
     }
 }
+
+#[test]
+fn repeated_headless_inspection_sees_replaced_png_and_sidecar() {
+    let pack = Pack::new("cached-replaced-assets");
+    let mut client = Client::new(&pack, false);
+    let asset = "assets/test_pack/textures/item/coil.png";
+    let palette = || json!({"view":"palette","assetId":asset,"scope":"source_sheet","limit":1});
+    let first = client.tool("inspect_asset", palette());
+    let data = &first["structuredContent"];
+    assert_eq!(data["totalPixels"], 8);
+    assert_eq!(data["source"], "saved");
+    let mut next = palette();
+    next["snapshotId"] = data["snapshotId"].clone();
+    next["offset"] = data["nextOffset"].clone();
+    let animation = || json!({"view":"animation","assetId":asset,"step":0});
+    fs::write(&pack.metadata, br#"{"animation":{"frametime":8}}"#).unwrap();
+    let timeline = client.tool("inspect_asset", animation());
+    assert_eq!(timeline["structuredContent"]["preview"]["durationTicks"], 8);
+    error(
+        &client.tool("inspect_asset", next),
+        "STALE_PALETTE_SNAPSHOT",
+    );
+    let replacement = pack.root.join("replacement.png");
+    texture_core::publish_new_png(&replacement, 1, 1, &[200, 20, 30, 255]).unwrap();
+    let replacement_bytes = fs::read(replacement).unwrap();
+    fs::write(&pack.png, &replacement_bytes).unwrap();
+    let refreshed = client.tool("inspect_asset", palette());
+    let refreshed = &refreshed["structuredContent"];
+    assert_eq!(refreshed["source"], "saved");
+    assert_eq!(refreshed["totalPixels"], 1);
+    assert_eq!(refreshed["colors"][0]["rgba"], "#C8141EFF");
+    assert_ne!(refreshed["snapshotId"], data["snapshotId"]);
+    assert_eq!(fs::read(&pack.png).unwrap(), replacement_bytes);
+    assert_eq!(
+        fs::read(&pack.metadata).unwrap(),
+        br#"{"animation":{"frametime":8}}"#
+    );
+    client.stop();
+}

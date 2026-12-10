@@ -160,9 +160,10 @@ fn detects_sidecar_rewrite_and_requires_explicit_reload() {
         "EXTERNAL_CHANGE"
     );
     assert_eq!(fs::read(dir.path().join("lamp.png")).unwrap(), LAMP);
+    assert_eq!(ws.open("lamp.png").unwrap_err().code(), "EXTERNAL_CHANGE");
     assert!(
-        ws.open("lamp.png").unwrap().dirty,
-        "draft stays available for inspection"
+        ws.cached_snapshot("lamp.png").unwrap().dirty,
+        "unverified live draft stays cached for rescue, not served as current"
     );
     let after = ws.reload("lamp.png", 1).unwrap();
     assert_eq!(after.revision, 2);
@@ -614,4 +615,128 @@ fn all_dirty_cache_requires_explicit_save_or_undo_before_loading_another_asset()
     assert!(workspace.open("next.png").is_ok());
     assert!(workspace.open("panel-1.png").unwrap().dirty);
     assert_ne!(fs::read(dir.path().join("panel-0.png")).unwrap(), PANEL);
+}
+
+#[test]
+fn cached_reopen_refreshes_read_only_png_and_sidecar_as_new_revisions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("probe.png");
+    let mut original = Vec::new();
+    let mut encoder = png::Encoder::new(&mut original, 2, 4);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .add_itxt_chunk("Description".into(), "Read only".into())
+        .unwrap();
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[1, 2, 3, 255].repeat(8))
+        .unwrap();
+    fs::write(&path, &original).unwrap();
+    place(
+        &dir,
+        "probe.png.mcmeta",
+        br#"{"animation":{"frametime":4}}"#,
+    );
+    let mut ws = Workspace::new(dir.path()).unwrap();
+    let first = ws.open("probe.png").unwrap();
+    assert_eq!((first.width, first.height, first.writable), (2, 4, false));
+    assert_eq!(first.animation.unwrap().frames[0].time, 4);
+    place(
+        &dir,
+        "probe.png.mcmeta",
+        br#"{"animation":{"frametime":8}}"#,
+    );
+    assert_eq!(
+        ws.verified_snapshot("probe.png").unwrap_err().code(),
+        "EXTERNAL_CHANGE"
+    );
+    let second = ws.open("probe.png").unwrap();
+    assert!(second.revision > first.revision);
+    assert_eq!(second.animation.unwrap().frames[0].time, 8);
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let replacement = dir.path().join("replacement.png");
+    texture_core::publish_new_png(&replacement, 1, 1, &[200, 20, 30, 255]).unwrap();
+    let new_bytes = fs::read(replacement).unwrap();
+    fs::write(&path, &new_bytes).unwrap();
+    let third = ws.open("probe.png").unwrap();
+    assert!(third.revision > second.revision);
+    assert_eq!((third.width, third.height, third.dirty), (1, 1, false));
+    assert_eq!(third.rgba, [200, 20, 30, 255]);
+    assert_eq!(
+        ws.preview("probe.png", first.revision, &[])
+            .unwrap_err()
+            .code(),
+        "STALE_REVISION"
+    );
+    assert_eq!(fs::read(&path).unwrap(), new_bytes);
+}
+
+#[test]
+fn editor_reselects_other_dirty_asset_after_external_deletion_or_replacement() {
+    for delete in [true, false] {
+        let (root, mut ws) = sample();
+        let a = ws.open("lamp.png").unwrap();
+        // One iteration has a pixel draft; the other has only a metadata draft.
+        let expected = if delete {
+            ws.edit("lamp.png", a.revision, &[edit(0, 0, [4, 3, 2, 1])])
+                .unwrap()
+        } else {
+            ws.edit_timeline(
+                "lamp.png",
+                a.revision,
+                texture_core::TimelineAction::Time {
+                    step: 0,
+                    ticks: Some(91),
+                },
+            )
+            .unwrap()
+        };
+        place(&root, "panel.png", PANEL);
+        let (b, conflict) = ws.open_for_editor("panel.png").unwrap();
+        assert!(!conflict);
+        let a_path = root.path().join("lamp.png");
+        if delete {
+            fs::remove_file(&a_path).unwrap();
+            assert!(!ws
+                .list_assets()
+                .unwrap()
+                .iter()
+                .any(|a| a.asset_id == "lamp.png"));
+            assert!(ws
+                .editor_assets()
+                .unwrap()
+                .iter()
+                .any(|a| a.asset_id == "lamp.png"));
+        } else {
+            fs::write(
+                root.path().join("lamp.png.mcmeta"),
+                br#"{"animation":{"frametime":57}}"#,
+            )
+            .unwrap();
+        }
+        assert_eq!(ws.open("lamp.png").unwrap_err().code(), "EXTERNAL_CHANGE");
+        let (reopened, conflict) = ws.open_for_editor("lamp.png").unwrap();
+        assert!(conflict);
+        assert_eq!(reopened.revision, expected.revision);
+        assert_eq!(reopened.rgba, expected.rgba);
+        assert_eq!(reopened.animation, expected.animation);
+        assert_eq!(reopened.dirty, delete);
+        assert_eq!(reopened.timeline.unwrap().dirty, !delete);
+        assert_eq!(ws.open("panel.png").unwrap().revision, b.revision);
+        let target = root.path().join("recovered.png");
+        assert!(ws
+            .rescue_texture("lamp.png", reopened.revision, &target)
+            .unwrap());
+        assert!(target.exists());
+        if delete {
+            assert!(!a_path.exists());
+        } else {
+            assert_eq!(
+                fs::read(root.path().join("lamp.png.mcmeta")).unwrap(),
+                br#"{"animation":{"frametime":57}}"#
+            );
+        }
+    }
 }

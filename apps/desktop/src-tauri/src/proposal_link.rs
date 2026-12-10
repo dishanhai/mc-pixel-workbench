@@ -399,20 +399,14 @@ impl Inbox {
                 "The desktop workspace changed during palette inspection. Reconnect the MCP client.",
             ));
         }
-        if stamp
-            .asset_revision
-            .as_ref()
-            .is_some_and(|(asset, revision, dirty)| {
-                workspace
-                    .cached_snapshot(asset)
-                    .map(|s| (s.revision, s.dirty))
-                    != Some((*revision, *dirty))
-            })
-        {
-            return Err(LinkError::new(
-                "STALE_PALETTE_SNAPSHOT",
-                "The texture changed during palette inspection. Request its first page again.",
-            ));
+        if let Some((asset, revision, dirty)) = stamp.asset_revision.as_ref() {
+            let current = workspace.verified_snapshot(asset).map_err(core_error)?;
+            if current.map(|s| (s.revision, s.dirty)) != Some((*revision, *dirty)) {
+                return Err(LinkError::new(
+                    "STALE_PALETTE_SNAPSHOT",
+                    "The texture changed during palette inspection. Request its first page again.",
+                ));
+            }
         }
         Ok(())
     }
@@ -432,7 +426,8 @@ impl Inbox {
                 "The desktop workspace changed during the audit. Reconnect the MCP client.",
             ));
         }
-        if workspace.cached_revision(&stamp.asset_id) != Some(stamp.revision) {
+        if workspace.verified_snapshot(&stamp.asset_id).map_err(core_error)?
+            .map(|doc| doc.revision) != Some(stamp.revision) {
             return Err(LinkError::new(
                 "STALE_REVISION",
                 "The document changed while the audit was running; inspect and retry.",
@@ -497,6 +492,14 @@ impl Inbox {
             ));
         }
         Ok(proposal)
+    }
+
+    pub(crate) fn source_conflict(&mut self, asset_id: &str) {
+        for proposal in self.entries.iter_mut().filter(|p| {
+            p.asset_id == asset_id && matches!(p.state, Status::Proposal | Status::Draft)
+        }) {
+            proposal.state = Status::Stale;
+        }
     }
 
     pub(crate) fn observe(&mut self, doc: &Snapshot, saved: bool) {
@@ -1332,7 +1335,10 @@ mod tests {
             "EXTERNAL_CHANGE"
         );
         assert_eq!(inbox.entry(&id).unwrap().state, Status::Stale);
-        assert_eq!(ws.open(ASSET).unwrap().revision, 0);
+        let reopened = ws.open(ASSET).unwrap();
+        assert!(reopened.revision > 0);
+        assert!(reopened.animation.is_none());
+        assert!(!reopened.dirty);
         assert_eq!(fs::read(root.path().join(ASSET)).unwrap(), PNG);
     }
 
@@ -1536,4 +1542,34 @@ mod tests {
             "STALE_PALETTE_SNAPSHOT"
         );
     }
+
+    #[test]
+    fn external_change_between_live_palette_capture_and_receipt_is_not_saved() {
+        let (root, mut ws) = workspace();
+        let mut inbox = Inbox::new("fixture".into());
+        let epoch = inbox.epoch.clone();
+        let request = || Request {
+            workspace_key: "fixture".into(),
+            method: Method::Inspect,
+            params: json!({"workspaceSession":epoch,"assetId":ASSET,"view":"palette","scope":"source_sheet"}),
+        };
+        let pending = inbox.prepare_palette(&mut ws, request()).unwrap();
+        let (stamp, _) = pending.run().unwrap();
+        fs::write(root.path().join(format!("{ASSET}.mcmeta")), br#"{"animation":{"frametime":27}}"#).unwrap();
+        assert_eq!(inbox.validate_palette(&ws, &stamp).unwrap_err().code, "EXTERNAL_CHANGE");
+        let second = inbox.dispatch(&mut ws, request()).unwrap();
+        assert_eq!(second["data"]["source"], "saved");
+
+        let target = root.path().join(ASSET);
+        let replacement = root.path().join("replacement.png");
+        texture_core::publish_new_png(&replacement, 1, 1, &[97, 89, 53, 255]).unwrap();
+        fs::copy(&replacement, &target).unwrap();
+        let third = inbox.dispatch(&mut ws, request()).unwrap();
+        assert_eq!(third["data"]["source"], "saved");
+        assert_eq!(third["data"]["totalPixels"], 1);
+        assert_eq!(third["data"]["colors"][0]["rgba"], "#615935FF");
+        assert_ne!(third["data"]["snapshotId"], second["data"]["snapshotId"]);
+        assert_eq!(fs::read(&target).unwrap(), fs::read(replacement).unwrap());
+    }
+
 }

@@ -130,7 +130,10 @@ fn oid(raw: &str) -> bool {
 }
 
 fn git_path(root: &Path, asset: &str) -> Cmd<String> {
-    if !asset.ends_with(".png")
+    if !Path::new(asset)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
         || asset.len() > 2048
         || asset.contains(['\\', ':'])
         || asset.chars().any(char::is_control)
@@ -421,7 +424,7 @@ mod tests {
         let repo = scratch.path().join("repo");
         let asset_dir = repo.join("pack");
         fs::create_dir_all(&asset_dir).unwrap();
-        let path = asset_dir.join("probe[1].png");
+        let path = asset_dir.join("probe[1].PNG");
         let png = include_bytes!(
             "../../../../fixtures/sample-pack/assets/workbench/textures/block/lumen_lamp.png"
         );
@@ -465,8 +468,8 @@ mod tests {
         let before = fs::read(repo.join(".git/index")).unwrap();
         fs::write(&path, b"not a committed PNG").unwrap();
         assert_eq!(refs(&asset_dir).ok().unwrap(), vec!["refs/heads/fixture"]);
-        let relative = git_path(&asset_dir, "probe[1].png").ok().unwrap();
-        assert_eq!(relative, "pack/probe[1].png");
+        let relative = git_path(&asset_dir, "probe[1].PNG").ok().unwrap();
+        assert_eq!(relative, "pack/probe[1].PNG");
         let commit = strings(
             git(&asset_dir, &["rev-parse", "HEAD"], 1024)
                 .ok()

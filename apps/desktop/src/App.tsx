@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { api, native, normalizeFailure } from "./api.ts";
-import type { Diff, Failure, McpState, PixelEdit, Point, Project, ProposalDetail, Region, RGBA, Snapshot, TimelineAction } from "./api.ts";
+import type { Diff, EditorOpen, Failure, McpState, PixelEdit, Point, Project, ProposalDetail, Region, RGBA, Snapshot, TimelineAction } from "./api.ts";
 import { Icon, Mark } from "./icons.tsx";
 import { PixelCanvas, PreviewTile } from "./PixelCanvas.tsx";
 import type { Tool } from "./PixelCanvas.tsx";
@@ -19,6 +19,8 @@ import { TimelinePane } from "./TimelinePane.tsx";
 import { atTick, sourceRegion, starts } from "./timeline-clock.ts";
 import { nextRecent } from "./palette-state.ts";
 import { editDraft, newImage, stepDraft, validSize } from "./precision.ts";
+import { currentDiskConflict, detectedDiskConflict, hasRescuableDraft } from "./draft-rescue.ts";
+import type { DiskConflict } from "./draft-rescue.ts";
 import type { ImageDraft } from "./precision.ts";
 
 const tools = [
@@ -32,7 +34,7 @@ const palette: RGBA[] = [
   [234, 168, 173, 255], [25, 28, 27, 255], [137, 145, 153, 255], [122, 91, 60, 255],
 ];
 const labels: Record<string, string> = {
-  EXTERNAL_CHANGE: "磁盘文件已变更。未覆盖原文件，你的画布修改仍在。",
+  EXTERNAL_CHANGE: "磁盘文件已变更，原文件没有被覆盖。",
   STALE_REVISION: "文档版本已变化。本次操作没有写入。",
   WORKSPACE_BUSY: "这个工作区已被另一工坊或 MCP 占用。请先关闭使用它的程序。",
   DIRTY_BUFFER: "还有未保存的笔触。先保存，或通过“从磁盘重载”明确放弃。",
@@ -78,6 +80,7 @@ export function App() {
   const [playing, setPlaying] = useState(false);
   const [comparison, setComparison] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
+  const [detectedConflict, setDetectedConflict] = useState<DiskConflict | null>(null);
   const [status, setStatus] = useState("选择文件或工作区开始");
   const [busy, setBusy] = useState("");
   const [confirm, setConfirm] = useState<"reload" | "exit" | "discardNew" | null>(null);
@@ -150,11 +153,11 @@ export function App() {
     }
   }
 
-  function newTexture(next: Snapshot | null) {
+  function newTexture(next: Snapshot | null, verifiedDisk = true) {
     setHealthFocus(null);
     setPreviewFrame(null);
     setDoc(next);
-    setBaseline(next && (draftBaselines.current.get(next.assetId) ?? next));
+    setBaseline(verifiedDisk && next ? draftBaselines.current.get(next.assetId) ?? next : null);
     setDiff(null);
     setSource(next?.animation?.frames[0]?.index ?? -1);
     setSelected(0);
@@ -172,6 +175,7 @@ export function App() {
     if (project?.sessionId !== next.sessionId) {
       setRecent([]);
       draftBaselines.current.clear();
+      setDetectedConflict(null);
       setMcp(EMPTY_MCP);
       refreshMcp();
     }
@@ -182,7 +186,7 @@ export function App() {
     setPage(0);
   }
 
-  async function run(label: string, action: () => Promise<void>): Promise<boolean> {
+  async function run(label: string, action: () => Promise<void>, source?: Snapshot): Promise<boolean> {
     if (!native) { setFailure({ code: "NO_BRIDGE", message: "" }); return false; }
     if (working.current || live.current.stroke) return false;
     working.current = true;
@@ -193,6 +197,8 @@ export function App() {
       return true;
     } catch (error) {
       const failure = normalizeFailure(error);
+      const external = detectedDiskConflict(failure,project?.sessionId,source);
+      if (external) setDetectedConflict(external);
       setFailure(failure);
       setStatus("操作未完成");
       return false;
@@ -219,26 +225,35 @@ export function App() {
     });
   };
 
+  function openInEditor(opened: EditorOpen, sessionId: number) {
+    const snapshot = opened.snapshot;
+    newTexture(snapshot,!opened.externalChange);
+    if (opened.externalChange) {
+      const issue = { code: "EXTERNAL_CHANGE", message: "当前显示的是内存里的未保存草稿，不是磁盘上的最新版。" };
+      setDetectedConflict(detectedDiskConflict(issue,sessionId,snapshot));
+      setStatus("已打开内存草稿：" + fileName(snapshot.assetId));
+    } else setStatus("已打开 " + fileName(snapshot.assetId));
+  }
+
   const pickPng = () => {
     if (!clean()) return;
     void run("打开 PNG", async () => {
       const selected = await api.pickTexture();
       if (!selected) return;
       acceptProject(selected.project);
-      newTexture(selected.snapshot);
-      setStatus("已打开 " + fileName(selected.snapshot.assetId));
+      openInEditor(selected,selected.project.sessionId);
     });
   };
 
   const openAsset = (assetId: string) => {
-    if (assetId === doc?.assetId || copy || imageDraft) return;
+    if (!project || assetId === doc?.assetId || copy || imageDraft) return;
+    const sessionId = project.sessionId;
     void run("打开材质", async () => {
-      const next = await api.open(assetId);
-      newTexture(next);
-      if (next.dirty) {
-        try { setDiff(await api.diff(next.assetId)); } catch { setDiff(null); }
+      const opened = await api.openForEditor(sessionId,assetId);
+      openInEditor(opened,sessionId);
+      if (opened.snapshot.dirty && !opened.externalChange) {
+        try { setDiff(await api.diff(opened.snapshot.assetId)); } catch { setDiff(null); }
       }
-      setStatus("已打开 " + fileName(assetId));
     });
   };
 
@@ -272,7 +287,7 @@ export function App() {
         catch { setDiff(null); }
       }
       setStatus(label === "保存文件" ? "已保存到磁盘" : label === "从磁盘重载" ? "已从磁盘重载" : label + "完成");
-    });
+    }, doc);
   };
   const commit = (edits: PixelEdit[]) => mutate("笔触", async snapshot => {
     const next = await api.edit(snapshot, edits);
@@ -411,7 +426,16 @@ export function App() {
     void run("导出副本", async () => {
       const result = await api.exportPng(project.sessionId, doc, frame);
       if (result) setStatus("已导出 " + result.name + (result.paired ? " + .mcmeta" : "") + " · 原文件未改");
-    });
+    }, doc);
+  }
+
+  function rescueDraft() {
+    const conflict = currentDiskConflict(detectedConflict, project?.sessionId, doc);
+    if (!project || !doc || imageDraft || copy || activePreview || !hasRescuableDraft(doc,conflict)) return;
+    void run("从内存另存草稿", async () => {
+      const result = await api.rescueTexture(project.sessionId,doc);
+      if (result) setStatus("草稿副本已另存到所选位置：" + result.name + (result.paired ? " + .mcmeta" : "") + " · 原材质仍有未保存草稿");
+    },doc);
   }
 
   function editTimeline(action: TimelineAction, pick?: number) {
@@ -426,7 +450,7 @@ export function App() {
       setTick(starts(next.animation!)[index]);
       setPlaying(false);
       setStatus("已更新时序草稿");
-    });
+    }, doc);
   }
 
   function saveTiming() {
@@ -434,7 +458,7 @@ export function App() {
     void run("保存时序", async () => {
       setSnapshot(await api.saveTimeline(doc));
       setStatus("已保存 .png.mcmeta，未改动 PNG");
-    });
+    }, doc);
   }
 
   function appendFrame(at: number) {
@@ -443,7 +467,7 @@ export function App() {
       const draft = await api.previewAppend(doc, at);
       setCopy({ doc: draft, at, name: fileName(doc.assetId).replace(/\.png$/i, "_animated.png"), edits: new Map() });
       setPlaying(false);
-    });
+    }, doc);
   }
 
   async function commitCopy(edits: PixelEdit[]) {
@@ -472,7 +496,7 @@ export function App() {
       setCopy(null);
       setProject(project => project && { ...project, assets: [...project.assets, next].sort((a, b) => a.assetId.localeCompare(b.assetId)) });
       setStatus("已另存 " + fileName(next.assetId) + "；原图和原草稿未改动");
-    });
+    }, doc);
   }
 
   function refreshMcp() {
@@ -625,8 +649,11 @@ export function App() {
   const canSave = Boolean(imageDraft || doc?.dirty && doc.writable) && !busy && !activePreview && !copy;
   const selectionNote = animationNote(doc, source);
   const count = diff?.revision === doc?.revision ? diff?.changedPixels : undefined;
-  const diskConflict = failure?.code === "EXTERNAL_CHANGE" || failure?.code === "STALE_REVISION";
-  const notice = failure && (labels[failure.code] ?? failure.message);
+  const conflict = currentDiskConflict(detectedConflict,project?.sessionId,doc);
+  const showReload = Boolean(conflict || failure?.code === "STALE_REVISION");
+  const showRescue = native && !imageDraft && !copy && !activePreview && hasRescuableDraft(doc,conflict);
+  const issue = conflict?.cause ?? failure;
+  const notice = issue && (labels[issue.code] ?? issue.message);
   const animation = doc?.animation;
   const alphaWritable = displayedDoc?.alphaWritable !== false;
 
@@ -665,7 +692,7 @@ export function App() {
               title={asset.assetId} aria-current={doc?.assetId === asset.assetId ? "true" : undefined}
               disabled={Boolean(busy || copy || imageDraft)} onClick={() => openAsset(asset.assetId)}>
               <Icon name="image" size={16}/><span><strong>{fileName(asset.assetId)}</strong>
-                <small>{asset.assetId.includes("/") ? asset.assetId.slice(0, asset.assetId.lastIndexOf("/")) : byteSize(asset.sizeBytes)}</small></span>
+                <small>{asset.sizeBytes === 0 && draftBaselines.current.has(asset.assetId) ? "内存草稿 · 未列入磁盘" : asset.assetId.includes("/") ? asset.assetId.slice(0, asset.assetId.lastIndexOf("/")) : byteSize(asset.sizeBytes)}</small></span>
               {draftBaselines.current.has(asset.assetId) && <i aria-label="未保存"/>}
             </button>)}
             {!filtered.length && <p className="quiet">没有匹配的 PNG。</p>}
@@ -695,9 +722,15 @@ export function App() {
           </div>
         </div>
         {notice && <div className="notice" role="alert">
-          <span>{notice}{failure?.message && labels[failure.code] && <small>{failure.message}</small>}</span>
-          {diskConflict && <button className="btn compact" onClick={reload}>检查并重载</button>}
-          <button className="icon-btn" aria-label="关闭提示" onClick={() => setFailure(null)}><Icon name="close"/></button>
+          <span>{notice}{issue?.message && labels[issue.code] && <small>{issue.message}</small>}
+            {showRescue && <small>可用内存中的像素和时序另存副本；不会重载源文件，也不会把原草稿标记为已保存。</small>}
+            {conflict && failure && failure.code !== "EXTERNAL_CHANGE" && <small>{labels[failure.code] ?? failure.message}</small>}</span>
+          <div className="notice-actions">
+            {showRescue && <button className="btn primary compact" disabled={Boolean(busy)} onClick={rescueDraft}>从内存另存草稿</button>}
+            {showReload && <button className="btn compact" disabled={Boolean(busy)} onClick={reload}>检查并重载</button>}
+            <button className="icon-btn" aria-label="关闭提示" disabled={Boolean(busy)}
+              onClick={() => { setFailure(null); setDetectedConflict(null); }}><Icon name="close"/></button>
+          </div>
         </div>}
 
         {showMcp && !copy && !imageDraft && <McpDock state={mcp} detail={proposalDetail} doc={doc}

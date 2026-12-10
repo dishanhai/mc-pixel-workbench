@@ -71,6 +71,11 @@ try {
         window.calls.push({cmd,args});
         if (cmd === "mcp_state") return {enabled:false,listening:false,seenCli:false,error:null,proposals:[]};
         if (cmd === "pick_texture") return {project,snapshot:structuredClone(doc)};
+        if (cmd === "open_texture_for_editor") return {
+          snapshot:args.assetId === assetId ? structuredClone(doc)
+            : {...doc,assetId:args.assetId,animation:null,timeline:null,revision:800},
+          externalChange:false,
+        };
         if (cmd === "open_texture") return args.assetId === assetId ? structuredClone(doc)
           : {...doc,assetId:args.assetId,animation:null,timeline:null,revision:800};
         if (cmd === "texture_palette") return {scope:args.scope,totalPixels:4,transparentPixels:0,distinctVisibleColors:0,colors:[]};

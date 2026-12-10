@@ -314,9 +314,79 @@ impl Workspace {
             .map(|snapshot| snapshot.revision)
     }
 
+    /// Verify the cached PNG and companion before reporting their contents as current.
+    pub fn verified_snapshot(&self, asset_id: &str) -> Result<Option<&Snapshot>> {
+        let Some(doc) = self.documents.get(asset_id) else {
+            return Ok(None);
+        };
+        doc.check_disk(&self.root)?;
+        Ok(Some(&doc.current))
+    }
+
     pub fn open(&mut self, asset_id: &str) -> Result<Snapshot> {
+        let next_revision = self.next_revision;
         let id = self.ensure_open(asset_id)?;
+        if self.next_revision == next_revision {
+            let doc = &self.documents[&id];
+            match doc.check_disk(&self.root) {
+                Ok(_) => {}
+                // A clean read can follow disk changes; a draft or live undo/redo
+                // history must survive until the user deliberately reloads or rescues it.
+                Err(Error::ExternalChange)
+                    if !doc.current.dirty
+                        && !doc.timeline.as_ref().is_some_and(Timeline::dirty)
+                        && doc.undo.is_empty()
+                        && doc.redo.is_empty() =>
+                {
+                    return self.reload(&id, doc.current.revision);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         Ok(self.documents[&id].current.clone())
+    }
+
+    /// An explicit desktop editor selection can recover a conflicted cached draft.
+    /// The second return value must be displayed as an external conflict, never as saved.
+    pub fn open_for_editor(&mut self, asset_id: &str) -> Result<(Snapshot, bool)> {
+        match self.open(asset_id) {
+            Ok(snapshot) => Ok((snapshot, false)),
+            Err(Error::ExternalChange) => {
+                let doc = self.documents.get(asset_id).ok_or(Error::ExternalChange)?;
+                if !doc.has_unsaved_changes() {
+                    return Err(Error::ExternalChange);
+                }
+                Ok((doc.current.clone(), true))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Editor navigation must keep drafts selectable after their backing files disappear.
+    /// MCP still enumerates disk assets through list_assets.
+    pub fn editor_assets(&self) -> Result<Vec<AssetSummary>> {
+        let mut assets = self.list_assets()?;
+        let mut missing = Vec::new();
+        for doc in self
+            .documents
+            .values()
+            .filter(|doc| doc.has_unsaved_changes())
+        {
+            let asset_id = &doc.current.asset_id;
+            if assets
+                .binary_search_by(|asset| asset.asset_id.cmp(asset_id))
+                .is_err()
+            {
+                missing.push(AssetSummary {
+                    asset_id: asset_id.clone(),
+                    // Draft-only row; there is no current file size to report.
+                    size_bytes: 0,
+                });
+            }
+        }
+        assets.extend(missing);
+        assets.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+        Ok(assets)
     }
 
     /// Explicitly discards the old draft on success. Revision IDs never rewind.
@@ -420,7 +490,9 @@ impl Workspace {
 
     pub fn diff(&mut self, asset_id: &str) -> Result<Diff> {
         let id = self.ensure_open(asset_id)?;
-        Ok(self.documents[&id].diff())
+        let doc = &self.documents[&id];
+        doc.check_disk(&self.root)?;
+        Ok(doc.diff())
     }
 
     pub fn save(&mut self, asset_id: &str, expected_revision: u64) -> Result<Snapshot> {
@@ -609,6 +681,65 @@ impl Workspace {
         Ok(candidate.metadata.is_some())
     }
 
+    /// Validate against the cached draft without opening or reloading the source.
+    pub fn check_rescue(&self, asset_id: &str, expected_revision: u64) -> Result<()> {
+        let doc = self
+            .documents
+            .get(asset_id)
+            .ok_or_else(|| Error::InvalidEdit("There is no in-memory draft to recover.".into()))?;
+        doc.check_revision(expected_revision)?;
+        if !doc.has_unsaved_changes() {
+            return Err(Error::InvalidEdit(
+                "There is no unsaved draft to recover.".into(),
+            ));
+        }
+        match doc.check_disk(&self.root) {
+            Err(Error::ExternalChange) => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(Error::InvalidEdit(
+                "The source has no external conflict; use normal export or save.".into(),
+            )),
+        }
+    }
+
+    pub fn rescue_texture(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        target: &Path,
+    ) -> Result<bool> {
+        self.check_rescue(asset_id, expected_revision)?;
+        let original = self.root.join(asset_relative(asset_id)?);
+        let target_name = target
+            .file_name()
+            .ok_or_else(|| Error::InvalidAsset("Choose a different PNG filename.".into()))?;
+        let target_parent = target
+            .parent()
+            .ok_or_else(|| Error::InvalidAsset("Choose an output directory.".into()))?
+            .canonicalize()?;
+        // The source may have been deleted. Even then the old pathname is not a recovery target.
+        let original_parent = original.parent().expect("valid asset path");
+        let original_parent = original_parent
+            .canonicalize()
+            .unwrap_or_else(|_| original_parent.to_owned());
+        let destination = target_parent.join(target_name);
+        let original = original_parent.join(original.file_name().expect("valid asset filename"));
+        let same = original == destination
+            || (cfg!(windows)
+                && original.to_string_lossy().to_lowercase()
+                    == destination.to_string_lossy().to_lowercase());
+        if same {
+            return Err(Error::InvalidAsset(
+                "Recover to an independent PNG, not the original source.".into(),
+            ));
+        }
+        let doc = &self.documents[asset_id];
+        let candidate = doc.export_candidate(None)?;
+        self.check_rescue(asset_id, expected_revision)?;
+        publish_texture_files(&destination, &candidate.png, candidate.metadata.as_deref())?;
+        Ok(candidate.metadata.is_some())
+    }
+
     pub fn audit(&mut self, asset_id: Option<&str>) -> Result<Vec<Finding>> {
         let requested = asset_id.map(|id| self.ensure_open(id)).transpose()?;
         audit::workspace(self, requested.as_deref())
@@ -735,6 +866,92 @@ pub(crate) fn publish_texture_files(
 #[cfg(test)]
 mod publish_tests {
     use super::*;
+
+    #[test]
+    fn rescue_keeps_conflicted_source_and_exact_live_pixel_and_timing_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("source.png");
+        let metadata = root.join("source.png.mcmeta");
+        let separate = root.join("rescued.png");
+        let collision = root.join("collision.png");
+        let png = png_io::encode_rgba(1, 2, &[7, 8, 9, 0, 0, 0, 0, 255]).unwrap();
+        let meta = br#"{"custom":{"original":7},"animation":{"frames":[0,1]}}"#;
+        publish_texture_files(&path, &png, Some(meta)).unwrap();
+        let mut ws = Workspace::new(&root).unwrap();
+        let saved = ws.open("source.png").unwrap();
+        let edited = ws
+            .edit(
+                "source.png",
+                saved.revision,
+                &[PixelEdit {
+                    x: 0,
+                    y: 1,
+                    rgba: [11, 22, 33, 128],
+                }],
+            )
+            .unwrap();
+        let draft = ws
+            .edit_timeline(
+                "source.png",
+                edited.revision,
+                TimelineAction::Time {
+                    step: 1,
+                    ticks: Some(13),
+                },
+            )
+            .unwrap();
+        assert!(ws
+            .rescue_texture("source.png", draft.revision, &separate)
+            .is_err());
+        let external = br#"{"custom":{"external":8},"animation":{"frames":[1,0]}}"#;
+        fs::write(&metadata, external).unwrap();
+        assert!(matches!(
+            ws.check_rescue("source.png", saved.revision),
+            Err(Error::StaleRevision { .. })
+        ));
+        fs::write(root.join("collision.png.mcmeta"), b"retain this").unwrap();
+        assert!(ws
+            .rescue_texture("source.png", draft.revision, &collision)
+            .is_err());
+        assert!(!collision.exists());
+        assert_eq!(
+            fs::read(root.join("collision.png.mcmeta")).unwrap(),
+            b"retain this"
+        );
+        assert!(ws
+            .rescue_texture("source.png", draft.revision, &separate)
+            .unwrap());
+        assert_eq!(fs::read(&path).unwrap(), png);
+        assert_eq!(fs::read(&metadata).unwrap(), external);
+        let live = ws.cached_snapshot("source.png").unwrap();
+        assert!(live.dirty && live.timeline.as_ref().unwrap().dirty);
+        let recovered = Document::load(&root, "rescued.png".into(), 0).unwrap();
+        assert_eq!(recovered.current.rgba, draft.rgba);
+        assert_eq!(recovered.current.animation.unwrap().frames[1].time, 13);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(root.join("rescued.png.mcmeta")).unwrap()
+            )
+            .unwrap()["custom"]["original"],
+            7
+        );
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&metadata).unwrap();
+        assert!(matches!(
+            ws.rescue_texture("source.png", draft.revision, &path),
+            Err(Error::InvalidAsset(_))
+        ));
+        assert!(!path.exists());
+        assert!(ws
+            .rescue_texture(
+                "source.png",
+                draft.revision,
+                &root.join("removed_source_recovery.png")
+            )
+            .unwrap());
+        assert_eq!(ws.cached_snapshot("source.png").unwrap().rgba, draft.rgba);
+    }
 
     #[test]
     fn transfer_preserves_originals_and_exports_drafts_or_selected_frame() {
@@ -870,6 +1087,10 @@ struct ExportCandidate<'a> {
 }
 
 impl Document {
+    fn has_unsaved_changes(&self) -> bool {
+        self.current.dirty || self.timeline.as_ref().is_some_and(Timeline::dirty)
+    }
+
     fn export_candidate(&self, frame: Option<u32>) -> Result<ExportCandidate<'_>> {
         if let Some(frame) = frame {
             let animation = self.current.animation.as_ref().ok_or_else(no_timeline)?;

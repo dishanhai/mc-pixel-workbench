@@ -243,7 +243,15 @@ fn timing_only_draft_stays_cached_and_external_changes_do_not_write() {
         ws.save_timeline(id, doc.revision),
         Err(Error::ExternalChange)
     ));
-    assert!(ws.open(id).unwrap().timeline.unwrap().dirty);
+    assert_eq!(ws.open(id).unwrap_err().code(), "EXTERNAL_CHANGE");
+    assert!(
+        ws.cached_snapshot(id)
+            .unwrap()
+            .timeline
+            .as_ref()
+            .unwrap()
+            .dirty
+    );
     assert_eq!(
         fs::read_to_string(&sidecar).unwrap(),
         r#"{"animation":{"frames":[2]}}"#
